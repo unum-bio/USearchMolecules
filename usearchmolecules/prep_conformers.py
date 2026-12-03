@@ -66,46 +66,45 @@ With larger batches the H100 yields ~30 mols/s and ~300 conf/s (10 conformers, 2
 
     pixi run python -m usearchmolecules.prep_conformers --datasets example --batch-size 2000
     pixi run python -m usearchmolecules.prep_conformers --datasets example --batch-size 2000 --use-gpu
+
+Project: USearchMolecules
+File: usearchmolecules/prep_conformers.py
+Author: Ash Vardanian
+Date: October 27, 2025
 """
+
+from __future__ import annotations
 
 import argparse
 import logging
 import os
-import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
+import numkong as nk
 import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
-from tqdm import tqdm
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from numpy.typing import NDArray
+from rdkit import Chem, rdBase
+from rdkit.Chem import Descriptors, rdDistGeom, rdForceFieldHelpers, rdMolDescriptors
+from tqdm import tqdm  # type: ignore[import-untyped]
 
-from usearchmolecules.dataset import is_fingerprint_shard
-
-try:
-    import numkong as nk
-    from rdkit import Chem, RDLogger
-    from rdkit.Chem import AllChem, Descriptors, rdMolDescriptors
-except ImportError:
-    print("Error: RDKit and NumKong are required for conformer generation")
-    print("Install with: uv pip install 'usearch-molecules[dev]'")
-    sys.exit(1)
+from usearchmolecules.dataset import atomic_output, is_fingerprint_shard
 
 # Optional GPU acceleration with nvMolKit
 try:
-    from nvmolkit import embedMolecules, mmffOptimization
-    from nvmolkit.types import HardwareOptions
+    from nvmolkit import embedMolecules, mmffOptimization  # type: ignore[import-not-found,import-untyped]
+    from nvmolkit.types import HardwareOptions  # type: ignore[import-not-found,import-untyped]
 
     NVMOLKIT_AVAILABLE = True
 except ImportError:
     NVMOLKIT_AVAILABLE = False
 
-# Suppress RDKit warnings about unusual atom types, charges, etc.
-# These are expected for organometallics and exotic molecules in large databases
-RDLogger.DisableLog("rdApp.*")
-
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
+DEFAULT_BATCH_SIZE = 1000
 
 
 @dataclass
@@ -155,7 +154,20 @@ class ConformerStats:
         """Average MMFF94 energy across all conformers (kcal/mol)."""
         return self.sum_energy / self.molecules_processed if self.molecules_processed > 0 else 0.0
 
-    def to_dict(self) -> dict:
+    def accumulate(self, batch: ConformerStats) -> None:
+        """Combine counts, timings, and energy bounds from a batch."""
+        self.molecules_processed += batch.molecules_processed
+        self.molecules_failed += batch.molecules_failed
+        self.conformers_generated += batch.conformers_generated
+        self.conformers_optimized += batch.conformers_optimized
+        self.total_generation_time += batch.total_generation_time
+        self.total_optimization_time += batch.total_optimization_time
+        self.total_export_time += batch.total_export_time
+        self.min_energy = min(self.min_energy, batch.min_energy)
+        self.max_energy = max(self.max_energy, batch.max_energy)
+        self.sum_energy += batch.sum_energy
+
+    def to_dict(self) -> dict[str, int | float]:
         """Convert stats to dictionary for JSON export."""
         return {
             **asdict(self),
@@ -192,12 +204,12 @@ def generate_conformer_etkdg(
     # Add hydrogens if not present (returns new molecule)
     mol = Chem.AddHs(mol)
 
-    params = AllChem.ETKDGv3()
-    params.randomSeed = random_seed
-    params.numThreads = 0  # Use all available threads
-    params.useRandomCoords = use_random_coords
+    params = rdDistGeom.ETKDGv3()
+    params.randomSeed = random_seed  # type: ignore[assignment]
+    params.numThreads = 0  # type: ignore[assignment]
+    params.useRandomCoords = use_random_coords  # type: ignore[assignment]
 
-    conformer_ids = AllChem.EmbedMultipleConfs(mol, numConfs=num_conformers, params=params)
+    conformer_ids = rdDistGeom.EmbedMultipleConfs(mol, numConfs=num_conformers, params=params)
     return mol, list(conformer_ids)
 
 
@@ -217,13 +229,13 @@ def optimize_conformer_mmff(
         Tuple of (converged: bool, energy: float in kcal/mol)
     """
     # Set up MMFF94 force field
-    props = AllChem.MMFFGetMoleculeProperties(mol)
+    props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
     if props is None:
         # Expected for organometallics and exotic molecules - tracked in stats
         logger.debug("Could not get MMFF properties for molecule")
         return False, float("inf")
 
-    ff = AllChem.MMFFGetMoleculeForceField(mol, props, confId=conformer_id)
+    ff = rdForceFieldHelpers.MMFFGetMoleculeForceField(mol, props, confId=conformer_id)
     if ff is None:
         logger.debug(f"Could not create force field for conformer {conformer_id}")
         return False, float("inf")
@@ -279,7 +291,7 @@ def select_lowest_energy_conformer(mol: Chem.Mol, energies: list[tuple[int, bool
 def compute_boltzmann_weights(
     energies: list[float],
     temperature: float = 298.15,
-) -> np.ndarray:
+) -> NDArray[np.float64]:
     """Calculate Boltzmann population weights for conformers.
 
     Boltzmann weighting reflects the thermodynamic population of conformers
@@ -294,16 +306,16 @@ def compute_boltzmann_weights(
     Returns:
         Array of normalized Boltzmann weights summing to 1.0
     """
-    R = 0.001987204  # Gas constant in kcal/(mol·K)
-    energies = np.array(energies)
+    gas_constant = 0.001987204  # kcal/(mol·K)
+    values = np.asarray(energies, dtype=np.float64)
 
     # Shift energies relative to minimum to avoid numerical overflow
-    min_energy = np.min(energies)
-    delta_energies = energies - min_energy
+    delta_energies = values - values.min()
 
     # Calculate Boltzmann factors, then normalize to weights summing to 1.0
-    boltzmann_factors = np.exp(-delta_energies / (R * temperature))
-    return boltzmann_factors / np.sum(boltzmann_factors)
+    factors: NDArray[np.float64] = np.exp(-delta_energies / (gas_constant * temperature))
+    factors /= factors.sum()
+    return factors
 
 
 def conformer_to_molblock(mol: Chem.Mol, conformer_id: int = -1) -> bytes:
@@ -346,6 +358,8 @@ def remove_duplicate_conformers(
     mol: Chem.Mol,
     energies: list[tuple[int, bool, float]],
     rmsd_threshold: float = 0.5,
+    *,
+    out: NDArray[np.float64] | None = None,
 ) -> list[tuple[int, bool, float]]:
     """Remove conformers closer than the threshold after superposition.
 
@@ -357,6 +371,8 @@ def remove_duplicate_conformers(
         energies: `(conformer_id, converged, energy)` tuples in priority order.
             Sort by ascending energy to prefer lower-energy conformers.
         rmsd_threshold: RMSD cutoff for duplicates, in angstroms.
+        out: Optional writable, C-contiguous, one-dimensional float64 scratch buffer
+            with at least `len(energies) ** 2` elements.
 
     Returns:
         The retained entries in their original order.
@@ -366,7 +382,9 @@ def remove_duplicate_conformers(
 
     points = [mol.GetConformer(conformer_id).GetPositions() for conformer_id, _, _ in energies]
     packed = nk.shapes_pack(points, dtype="f32")
-    rmsds = np.asarray(nk.rmsds_packed(packed, packed))
+    count = len(energies)
+    rmsds = np.empty((count, count), dtype=np.float64) if out is None else out[: count * count].reshape(count, count)
+    nk.rmsds_packed(packed, packed, out=rmsds)
     kept: list[int] = []
     for row in range(len(energies)):
         if not any(rmsds[row, previous] < rmsd_threshold for previous in kept):
@@ -398,8 +416,8 @@ def process_batch_to_conformers_gpu(
         smiles_list: List of SMILES strings to process
         num_conformers: Number of conformers to generate per molecule
         optimization_iters: MMFF optimization iterations (0 to skip)
-        remove_duplicates: Remove duplicate conformers based on RMSD
-        rmsd_threshold: RMSD threshold for duplicate detection (Angstroms)
+        remove_duplicates: Retained for callers; the best conformer always survives deduplication
+        rmsd_threshold: Retained for callers of the best-conformer path
         random_seed: Random seed for reproducibility
 
     Returns:
@@ -454,9 +472,9 @@ def process_batch_to_conformers_gpu(
     )
 
     # Set up ETKDG parameters for nvMolKit
-    params = AllChem.ETKDGv3()
-    params.randomSeed = random_seed
-    params.useRandomCoords = True  # Required for nvMolKit
+    params = rdDistGeom.ETKDGv3()
+    params.randomSeed = random_seed  # type: ignore[assignment]
+    params.useRandomCoords = True  # type: ignore[assignment]
 
     # Generate conformers on GPU with proper error handling
     try:
@@ -491,7 +509,7 @@ def process_batch_to_conformers_gpu(
         invalid_indices = []
 
         for idx, mol in enumerate(molecules):
-            props = AllChem.MMFFGetMoleculeProperties(mol)
+            props = rdForceFieldHelpers.MMFFGetMoleculeProperties(mol)
             if props is not None:
                 valid_indices.append(idx)
                 valid_molecules.append(mol)
@@ -556,13 +574,7 @@ def process_batch_to_conformers_gpu(
                 stats.molecules_failed += 1
                 continue
 
-            # Remove duplicates if requested (CPU-based, can be slow)
-            if remove_duplicates and len(energies) > 1:
-                energies = remove_duplicate_conformers(mol, energies, rmsd_threshold)
-
-            # Select lowest energy conformer
-            best_conformer_id = energies[0][0]
-            best_energy = energies[0][2]
+            best_conformer_id, _, best_energy = energies[0]
 
             # Serialize best conformer
             mol_block = conformer_to_molblock(mol, best_conformer_id)
@@ -606,8 +618,8 @@ def process_batch_to_conformers(
         smiles_list: List of SMILES strings to process
         num_conformers: Number of conformers to generate per molecule
         optimization_iters: MMFF optimization iterations (0 to skip)
-        remove_duplicates: Remove duplicate conformers based on RMSD
-        rmsd_threshold: RMSD threshold for duplicate detection (Angstroms)
+        remove_duplicates: Retained for callers; the best conformer always survives deduplication
+        rmsd_threshold: Retained for callers of the best-conformer path
         random_seed: Random seed for reproducibility
 
     Returns:
@@ -642,33 +654,16 @@ def process_batch_to_conformers(
 
             stats.conformers_generated += len(conformer_ids)
 
-            # Optimize conformers if requested
+            best_conformer_id = conformer_ids[0]
+            best_energy = 0.0
             if optimization_iters > 0:
                 energies = optimize_all_conformers_mmff(mol, optimization_iters)
-
-                # Filter out conformers that failed MMFF (have infinite energy)
                 valid_energies = [e for e in energies if e[2] != float("inf")]
-
                 if valid_energies:
-                    # Optimization succeeded for at least some conformers
                     stats.conformers_optimized += len(valid_energies)
-
-                    # Remove duplicates if requested
-                    if remove_duplicates and len(valid_energies) > 1:
-                        valid_energies = remove_duplicate_conformers(mol, valid_energies, rmsd_threshold)
-
-                    # Select lowest energy conformer
-                    best_conformer_id = valid_energies[0][0]
-                    best_energy = valid_energies[0][2]
+                    best_conformer_id, _, best_energy = valid_energies[0]
                 else:
-                    # MMFF failed for all conformers - fall back to unoptimized
-                    logger.debug(f"MMFF optimization failed for {smiles}, using unoptimized conformer")
-                    best_conformer_id = conformer_ids[0]
-                    best_energy = 0.0
-            else:
-                # No optimization - just pick first conformer
-                best_conformer_id = conformer_ids[0]
-                best_energy = 0.0
+                    logger.debug("MMFF optimization failed for %s, using the embedded conformer", smiles)
 
             # Serialize best conformer
             mol_block = conformer_to_molblock(mol, best_conformer_id)
@@ -697,21 +692,23 @@ def process_batch_to_conformers(
 # region Shard Emission
 
 # The schema SmallField writes, so a fallback shard is interchangeable with a generated one.
-CONFORMER_SCHEMA = pa.schema([
-    pa.field("input_shard", pa.string(), nullable=False),
-    pa.field("input_row", pa.uint64(), nullable=False),
-    pa.field("smiles", pa.string(), nullable=False),
-    pa.field("conformer_index", pa.uint8(), nullable=False),
-    pa.field("status", pa.uint8(), nullable=False),
-    pa.field("n_heavy_atoms", pa.uint16()),
-    pa.field("n_atoms", pa.uint16()),
-    pa.field("n_bonds", pa.uint16()),
-    pa.field("molecular_weight", pa.float32()),
-    pa.field("n_conformers", pa.uint8()),
-    pa.field("conformer_coords", pa.list_(pa.float16())),
-    pa.field("conformer_energy", pa.float32()),
-    pa.field("usrcat", pa.list_(pa.float16())),
-])
+CONFORMER_SCHEMA = pa.schema(
+    [
+        pa.field("input_shard", pa.string(), nullable=False),
+        pa.field("input_row", pa.uint64(), nullable=False),
+        pa.field("smiles", pa.string(), nullable=False),
+        pa.field("conformer_index", pa.uint8(), nullable=False),
+        pa.field("status", pa.uint8(), nullable=False),
+        pa.field("n_heavy_atoms", pa.uint16()),
+        pa.field("n_atoms", pa.uint16()),
+        pa.field("n_bonds", pa.uint16()),
+        pa.field("molecular_weight", pa.float32()),
+        pa.field("n_conformers", pa.uint8()),
+        pa.field("conformer_coords", pa.list_(pa.float16())),
+        pa.field("conformer_energy", pa.float32()),
+        pa.field("usrcat", pa.list_(pa.float16())),
+    ]
+)
 
 # `conformer_status_t`, kept in step with SmallField's append-only enum.
 STATUS_SUCCESS = 0
@@ -728,6 +725,9 @@ def molecule_to_conformer_rows(
     num_conformers: int,
     optimization_iters: int,
     random_seed: int,
+    *,
+    rmsd_threshold: float | None = None,
+    rmsd_out: NDArray[np.float64] | None = None,
 ) -> list[dict]:
     """Generate one molecule's conformers as rows in SmallField's schema.
 
@@ -736,12 +736,23 @@ def molecule_to_conformer_rows(
     """
 
     def refusal(status: int) -> list[dict]:
-        return [{
-            "input_shard": input_shard, "input_row": input_row, "smiles": smiles,
-            "conformer_index": 0, "status": status, "n_heavy_atoms": None, "n_atoms": None,
-            "n_bonds": None, "molecular_weight": None, "n_conformers": None,
-            "conformer_coords": None, "conformer_energy": None, "usrcat": None,
-        }]
+        return [
+            {
+                "input_shard": input_shard,
+                "input_row": input_row,
+                "smiles": smiles,
+                "conformer_index": 0,
+                "status": status,
+                "n_heavy_atoms": None,
+                "n_atoms": None,
+                "n_bonds": None,
+                "molecular_weight": None,
+                "n_conformers": None,
+                "conformer_coords": None,
+                "conformer_energy": None,
+                "usrcat": None,
+            }
+        ]
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
@@ -753,9 +764,11 @@ def molecule_to_conformer_rows(
         mol_h, conformer_ids = generate_conformer_etkdg(mol, num_conformers, random_seed)
         if not conformer_ids:
             return refusal(STATUS_MMFF_UNCONVERGED)
-        energies = optimize_all_conformers_mmff(mol_h, optimization_iters) if optimization_iters else [
-            (cid, True, 0.0) for cid in conformer_ids
-        ]
+        energies = (
+            optimize_all_conformers_mmff(mol_h, optimization_iters)
+            if optimization_iters
+            else [(cid, True, 0.0) for cid in conformer_ids]
+        )
     except Exception:
         return refusal(STATUS_MMFF_UNCONVERGED)
 
@@ -763,10 +776,13 @@ def molecule_to_conformer_rows(
     if not usable:
         return refusal(STATUS_MMFF_UNCONVERGED)
 
+    if rmsd_threshold is not None:
+        usable = remove_duplicate_conformers(mol_h, usable, rmsd_threshold, out=rmsd_out)
+
     heavy = mol.GetNumAtoms()
     atoms = mol_h.GetNumAtoms()
     bonds = mol_h.GetNumBonds()
-    weight = float(Descriptors.MolWt(mol_h))
+    weight = float(Descriptors.MolWt(mol_h))  # type: ignore[attr-defined]
     rows = []
     for rank, (conformer_id, _, energy) in enumerate(usable):
         positions = mol_h.GetConformer(conformer_id).GetPositions()
@@ -775,169 +791,173 @@ def molecule_to_conformer_rows(
             shape = list(rdMolDescriptors.GetUSRCAT(mol_h, confId=conformer_id))
         except Exception:
             shape = None
-        rows.append({
-            "input_shard": input_shard, "input_row": input_row, "smiles": smiles,
-            "conformer_index": rank, "status": STATUS_SUCCESS, "n_heavy_atoms": heavy,
-            "n_atoms": atoms, "n_bonds": bonds, "molecular_weight": weight,
-            "n_conformers": len(usable),
-            "conformer_coords": positions.astype(np.float16).ravel().tolist(),
-            "conformer_energy": float(energy),
-            "usrcat": None if shape is None else np.asarray(shape, dtype=np.float16).tolist(),
-        })
+        rows.append(
+            {
+                "input_shard": input_shard,
+                "input_row": input_row,
+                "smiles": smiles,
+                "conformer_index": rank,
+                "status": STATUS_SUCCESS,
+                "n_heavy_atoms": heavy,
+                "n_atoms": atoms,
+                "n_bonds": bonds,
+                "molecular_weight": weight,
+                "n_conformers": len(usable),
+                "conformer_coords": positions.astype(np.float16).ravel().tolist(),
+                "conformer_energy": float(energy),
+                "usrcat": None if shape is None else np.asarray(shape, dtype=np.float16).tolist(),
+            }
+        )
     return rows
 
 
 def write_conformer_shard(
-    parquet_path: str,
+    parquet_path: str | os.PathLike[str],
     num_conformers: int = 3,
     optimization_iters: int = 200,
     random_seed: int = 42,
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    remove_duplicates: bool = False,
+    rmsd_threshold: float = 0.5,
+    progress: bool = False,
 ) -> int:
-    """Write `<stem>.3D.parquet` beside a fingerprint shard, in SmallField's schema."""
+    """Write `<stem>.3D.parquet` beside the source shard in SmallField's staging schema.
 
-    stem = os.path.basename(parquet_path).removesuffix(".parquet")
-    destination = os.path.join(os.path.dirname(parquet_path), f"{stem}.3D.parquet")
-    if os.path.exists(destination + ".encoded"):
-        logger.info(f"Skipping {stem}: already generated")
-        return 0
+    The output contains multiple conformer rows per molecule.
+    Returns the number of conformer rows written, or zero if the file was already generated.
+    """
+    parquet_path = Path(parquet_path)
+    stem = parquet_path.stem
+    destination = parquet_path.with_name(f"{stem}.3D.parquet")
+    marker = destination.with_suffix(".parquet.encoded")
+    if destination.is_file():
+        if not pq.read_schema(destination).equals(CONFORMER_SCHEMA):
+            raise FileExistsError(f"{destination} already contains a different conformer schema")
+        if marker.is_file():
+            logger.info("Skipping %s: already generated", stem)
+            return 0
 
-    smiles_rows = pq.read_table(parquet_path, columns=["smiles"])["smiles"].to_pylist()
-    rows = []
-    for input_row, smiles in enumerate(tqdm(smiles_rows, unit="mol", desc=stem)):
-        rows.extend(molecule_to_conformer_rows(
-            smiles, stem, input_row, num_conformers, optimization_iters, random_seed))
-
-    pq.write_table(pa.Table.from_pylist(rows, schema=CONFORMER_SCHEMA), destination, compression="snappy")
-    with open(destination + ".encoded", "w") as handle:
-        handle.write("ok\n")
-    logger.info(f"Wrote {destination}: {len(rows):,} conformer rows")
-    return len(rows)
+    threshold = rmsd_threshold if remove_duplicates else None
+    rmsd_out = np.empty(num_conformers**2, dtype=np.float64) if remove_duplicates else None
+    written = input_row = 0
+    with (
+        atomic_output(destination) as temporary,
+        pq.ParquetFile(parquet_path) as source,
+        pq.ParquetWriter(temporary, CONFORMER_SCHEMA, compression="snappy") as writer,
+        tqdm(total=source.metadata.num_rows, desc=stem, unit="mol", disable=not progress) as status,
+    ):
+        for batch in source.iter_batches(batch_size=batch_size, columns=["smiles"]):
+            rows = [
+                conformer
+                for row, smiles in enumerate(batch.column(0).to_pylist(), start=input_row)
+                for conformer in molecule_to_conformer_rows(
+                    smiles,
+                    stem,
+                    row,
+                    num_conformers,
+                    optimization_iters,
+                    random_seed,
+                    rmsd_threshold=threshold,
+                    rmsd_out=rmsd_out,
+                )
+            ]
+            writer.write_table(pa.Table.from_pylist(rows, schema=CONFORMER_SCHEMA))
+            written += len(rows)
+            input_row += batch.num_rows
+            status.update(batch.num_rows)
+    with atomic_output(marker) as temporary:
+        temporary.write_text("ok\n", encoding="utf-8")
+    logger.info("Wrote %s conformer rows to %s", written, destination)
+    return written
 
 
 # endregion Shard Emission
 
 
 def augment_parquet_with_conformers(
-    parquet_path: str,
-    batch_size: int = 1000,
+    parquet_path: str | os.PathLike[str],
+    batch_size: int = DEFAULT_BATCH_SIZE,
     num_conformers: int = 10,
     optimization_iters: int = 200,
     remove_duplicates: bool = True,
     rmsd_threshold: float = 0.5,
     use_gpu: bool = False,
+    *,
+    progress: bool = False,
 ) -> ConformerStats:
-    """Augment a single Parquet file with 3D conformers using batch processing.
+    """Add the lowest-energy conformer of each molecule to its fingerprint shard.
 
-    Processes molecules in batches for efficiency. With batch_size=1000 and
-    num_conformers=50, RDKit generates up to 50,000 conformers per batch,
-    which are filtered and regrouped into 1000 best conformers.
+    Rewrite the shard in batches and replace it once the new Parquet file is complete.
+    The output stores a mol block and its energy on each fingerprint row.
 
     Args:
-        parquet_path: Path to Parquet file
-        batch_size: Number of molecules to process in each batch
-        num_conformers: Number of conformers to generate per molecule
-        optimization_iters: MMFF optimization iterations (0 to skip)
-        remove_duplicates: Remove duplicate conformers based on RMSD
-        rmsd_threshold: RMSD threshold for duplicate detection (Angstroms)
-        use_gpu: Use GPU-accelerated nvMolKit for conformer generation
+        parquet_path: Fingerprint shard to update.
+        batch_size: Maximum number of molecules to process at once.
+        num_conformers: Number of conformers to attempt per molecule.
+        optimization_iters: Maximum MMFF optimization iterations, or zero to skip.
+        remove_duplicates: Compatibility parameter for callers of the best-conformer path.
+        rmsd_threshold: Compatibility parameter for callers of the best-conformer path.
+        use_gpu: Use nvMolKit to embed and optimize the conformers.
+        progress: Display progress while processing the shard.
 
     Returns:
-        ConformerStats with performance metrics
+        Statistics for the molecules and conformers processed.
     """
-    # Check if already processed
-    meta = pq.read_metadata(parquet_path)
-    column_names = meta.schema.names
-    if "conformer_3d" in column_names and "conformer_energy" in column_names:
-        logger.info(f"Skipping {parquet_path}: already has conformers")
+    original = pq.read_schema(parquet_path)
+    fields = {
+        "conformer_3d": pa.field("conformer_3d", pa.binary()),
+        "conformer_energy": pa.field("conformer_energy", pa.float64()),
+    }
+    missing = [field for name, field in fields.items() if name not in original.names]
+    if not missing:
+        logger.info("Skipping %s: already has conformers", parquet_path)
         return ConformerStats()
 
-    logger.info(f"Processing {parquet_path}")
-    table = pq.read_table(parquet_path)
-    smiles_array = table["smiles"].to_pylist()
+    existing = [fields.get(field.name, field) for field in original]
+    schema = pa.schema([*existing, *missing], metadata=original.metadata)
+    column_names = schema.names
 
-    conformer_3d_list = []
-    conformer_energy_list = []
+    process = process_batch_to_conformers_gpu if use_gpu else process_batch_to_conformers
     total_stats = ConformerStats()
-
-    # Track timing for throughput calculation
-    overall_start = time.time()
-    total_conformers_generated = 0
-    molecules_processed = 0
-
-    # Process in batches
-    num_batches = (len(smiles_array) + batch_size - 1) // batch_size
-
-    pbar = tqdm(
-        total=len(smiles_array),
-        desc="Generating conformers",
-        unit=" mol",
-        postfix={"mol/s": 0, "conf/s": 0, "failed": 0},
-    )
-
-    for batch_index in range(num_batches):
-        start_index = batch_index * batch_size
-        end_index = min((batch_index + 1) * batch_size, len(smiles_array))
-        batch_smiles = [str(s) for s in smiles_array[start_index:end_index]]
-
-        # Process entire batch (GPU or CPU)
-        process_fn = process_batch_to_conformers_gpu if use_gpu else process_batch_to_conformers
-        mol_blocks, energies, batch_stats = process_fn(
-            batch_smiles,
-            num_conformers=num_conformers,
-            optimization_iters=optimization_iters,
-            remove_duplicates=remove_duplicates,
-            rmsd_threshold=rmsd_threshold,
-        )
-
-        # Accumulate results
-        for mol_block, energy in zip(mol_blocks, energies, strict=True):
-            if mol_block is None:
-                conformer_3d_list.append(b"")
-                conformer_energy_list.append(float("inf"))
-            else:
-                conformer_3d_list.append(mol_block)
-                conformer_energy_list.append(energy)
-
-        # Update stats
-        total_stats.molecules_processed += batch_stats.molecules_processed
-        total_stats.molecules_failed += batch_stats.molecules_failed
-        total_stats.conformers_generated += batch_stats.conformers_generated
-        total_stats.conformers_optimized += batch_stats.conformers_optimized
-        total_stats.total_generation_time += batch_stats.total_generation_time
-        total_stats.sum_energy += batch_stats.sum_energy
-        total_stats.min_energy = min(total_stats.min_energy, batch_stats.min_energy)
-        total_stats.max_energy = max(total_stats.max_energy, batch_stats.max_energy)
-
-        molecules_processed += len(batch_smiles)
-        total_conformers_generated += batch_stats.conformers_generated
-
-        # Update progress bar
-        pbar.update(len(batch_smiles))
-        elapsed = time.time() - overall_start
-        if elapsed > 0:
-            pbar.set_postfix(
-                {
-                    "mol/s": f"{molecules_processed / elapsed:.1f}",
-                    "conf/s": f"{total_conformers_generated / elapsed:.0f}",
-                    "failed": total_stats.molecules_failed,
-                }
+    overall_start = time.perf_counter()
+    with (
+        atomic_output(parquet_path) as temporary,
+        pq.ParquetFile(parquet_path) as source,
+        pq.ParquetWriter(temporary, schema) as writer,
+        tqdm(total=source.metadata.num_rows, desc="Generating conformers", unit="mol", disable=not progress) as status,
+    ):
+        for batch in source.iter_batches(batch_size=batch_size):
+            smiles = batch.column("smiles").to_pylist()
+            mol_blocks, energies, stats = process(
+                smiles,
+                num_conformers=num_conformers,
+                optimization_iters=optimization_iters,
+                remove_duplicates=remove_duplicates,
+                rmsd_threshold=rmsd_threshold,
             )
-
-    pbar.close()
-
-    # Add columns to table
-    conformer_3d_array = pa.array([bytes(x) for x in conformer_3d_list], pa.binary())
-    conformer_energy_array = pa.array(conformer_energy_list, pa.float64())
-
-    conformer_3d_field = pa.field("conformer_3d", pa.binary(), nullable=True)
-    conformer_energy_field = pa.field("conformer_energy", pa.float64(), nullable=True)
-
-    table = table.append_column(conformer_3d_field, conformer_3d_array)
-    table = table.append_column(conformer_energy_field, conformer_energy_array)
-
-    # Write back to Parquet
-    pq.write_table(table, parquet_path)
-
+            conformers = {
+                "conformer_3d": pa.array(
+                    (block if block is not None else b"" for block in mol_blocks), type=pa.binary()
+                ),
+                "conformer_energy": pa.array(energies, type=pa.float64()),
+            }
+            columns = [
+                conformers[name] if name in conformers else batch.column(index)
+                for index, name in enumerate(column_names)
+            ]
+            writer.write_batch(pa.RecordBatch.from_arrays(columns, schema=schema))
+            total_stats.accumulate(stats)
+            status.update(batch.num_rows)
+            elapsed = time.perf_counter() - overall_start
+            if progress and elapsed > 0:
+                status.set_postfix(
+                    {
+                        "mol/s": f"{status.n / elapsed:.1f}",
+                        "conf/s": f"{total_stats.conformers_generated / elapsed:.0f}",
+                        "failed": total_stats.molecules_failed,
+                    }
+                )
     return total_stats
 
 
@@ -952,15 +972,15 @@ Examples:
   # Large batch processing for efficiency
   uv run python -m usearchmolecules.prep_conformers --datasets example --batch-size 2000
 
-  # Enable RMSD deduplication (disabled by default for performance)
-  uv run python -m usearchmolecules.prep_conformers --datasets example --remove-duplicates 1
+  # Write multiple conformers with RMSD deduplication
+  uv run python -m usearchmolecules.prep_conformers --datasets example --staging --remove-duplicates 1
 
   # GPU acceleration
   uv run python -m usearchmolecules.prep_conformers --datasets example --use-gpu
 """
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> int:
     """Main entry point with CLI argument parsing."""
     parser = argparse.ArgumentParser(
         description="Generate 3D conformers with ETKDG and MMFF94 (batch processing)",
@@ -978,7 +998,7 @@ def main():
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=1000,
+        default=DEFAULT_BATCH_SIZE,
         help="Number of molecules to process in each batch (default: 1000)",
     )
     parser.add_argument(
@@ -998,7 +1018,7 @@ def main():
         type=int,
         choices=[0, 1],
         default=0,
-        help="Remove duplicate conformers based on RMSD: 1=yes, 0=no (default: 0 for performance)",
+        help="Deduplicate conformers written by --staging by RMSD: 1=yes, 0=no (default: 0)",
     )
     parser.add_argument(
         "--rmsd-threshold",
@@ -1012,79 +1032,66 @@ def main():
         help="Use nvMolKit GPU acceleration (requires CUDA, nvMolKit)",
     )
 
-    args = parser.parse_args()
-
-    # Check for GPU/CUDA availability
-    if args.use_gpu:
-        if not NVMOLKIT_AVAILABLE:
-            logger.warning("GPU requested but nvMolKit not installed, falling back to CPU")
-            args.use_gpu = False
-        else:
-            # Try to create a HardwareOptions object to verify CUDA works
-            try:
-                _ = HardwareOptions()
-                logger.info("GPU acceleration enabled with nvMolKit")
-            except Exception as e:
-                logger.warning(f"GPU requested but CUDA initialization failed: {e}, falling back to CPU")
-                args.use_gpu = False
-
-    logger.info("Generating 3D conformers with ETKDG and MMFF94")
-    logger.info(
-        f"Datasets: {', '.join(args.datasets)} | "
-        f"Batch size: {args.batch_size} | "
-        f"Conformers: {args.conformers} | "
-        f"Optimizations: {args.optimizations} | "
-        f"Remove duplicates: {args.remove_duplicates} | "
-        f"RMSD threshold: {args.rmsd_threshold} Å | "
-        f"GPU: {args.use_gpu}"
+    parser.add_argument(
+        "--staging",
+        action="store_true",
+        help="Write a separate 3D Parquet shard in SmallField's row-per-conformer schema",
     )
 
+    args = parser.parse_args(argv)
+    if args.batch_size < 1 or args.conformers < 1 or args.optimizations < 0:
+        parser.error("batch size and conformer count must be positive, and optimizations must be nonnegative")
+    if not np.isfinite(args.rmsd_threshold) or args.rmsd_threshold < 0:
+        parser.error("--rmsd-threshold must be finite and nonnegative")
+    if args.use_gpu and not NVMOLKIT_AVAILABLE:
+        parser.error("--use-gpu requires nvMolKit and CUDA")
+    if args.use_gpu and args.staging:
+        parser.error("--staging uses the CPU conformer producer")
+    if args.staging and args.conformers > 255:
+        parser.error("--staging supports at most 255 conformers per molecule")
+
+    rdBase.DisableLog("rdApp.*")
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
+
     for dataset in args.datasets:
-        parquet_dir = f"data/{dataset}/parquet"
-        if not os.path.exists(parquet_dir):
-            logger.warning(f"Skipping {dataset}: directory {parquet_dir} not found")
+        directory = Path("data") / dataset / "parquet"
+        if not directory.is_dir():
+            logger.warning("Skipping %s: directory %s is missing", dataset, directory)
             continue
 
-        logger.info("")
-        logger.info(f"Processing dataset: {dataset}")
-
-        filenames = sorted(f for f in os.listdir(parquet_dir) if is_fingerprint_shard(f))
-        dataset_stats = ConformerStats()
-
-        for filename in filenames:
-            parquet_path = os.path.join(parquet_dir, filename)
-
-            try:
-                stats = augment_parquet_with_conformers(
-                    parquet_path,
+        paths = sorted(path for path in directory.iterdir() if is_fingerprint_shard(path.name))
+        if args.staging:
+            for path in paths:
+                write_conformer_shard(
+                    path,
                     batch_size=args.batch_size,
                     num_conformers=args.conformers,
                     optimization_iters=args.optimizations,
                     remove_duplicates=bool(args.remove_duplicates),
                     rmsd_threshold=args.rmsd_threshold,
-                    use_gpu=args.use_gpu,
+                    progress=True,
                 )
+            continue
 
-                # Accumulate stats
-                dataset_stats.molecules_processed += stats.molecules_processed
-                dataset_stats.molecules_failed += stats.molecules_failed
-                dataset_stats.conformers_generated += stats.conformers_generated
-                dataset_stats.conformers_optimized += stats.conformers_optimized
-                dataset_stats.total_generation_time += stats.total_generation_time
-                dataset_stats.total_optimization_time += stats.total_optimization_time
-                dataset_stats.sum_energy += stats.sum_energy
-                dataset_stats.min_energy = min(dataset_stats.min_energy, stats.min_energy)
-                dataset_stats.max_energy = max(dataset_stats.max_energy, stats.max_energy)
-
-            except Exception as e:
-                logger.error(f"Failed to process {filename}: {e}", exc_info=True)
-                raise
-
-        logger.info(f"✓ Successfully processed {dataset}")
-
-    logger.info("")
-    logger.info("Completed!")
+        dataset_stats = ConformerStats()
+        for path in paths:
+            stats = augment_parquet_with_conformers(
+                path,
+                batch_size=args.batch_size,
+                num_conformers=args.conformers,
+                optimization_iters=args.optimizations,
+                use_gpu=args.use_gpu,
+                progress=True,
+            )
+            dataset_stats.accumulate(stats)
+        logger.info(
+            "%s: processed %s molecules, %s failures",
+            dataset,
+            dataset_stats.molecules_processed,
+            dataset_stats.molecules_failed,
+        )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -286,6 +286,7 @@ The small-molecule shards come from the package's scripts and SmallField:
 - [SmallField](https://github.com/unum-science/SmallField) embeds and relaxes the conformers and computes their USRCAT vectors into the `.3D.parquet` shards.
 - `prep_sample.py` draws the `example` collection from the three sources.
 
+Encoding and conformer writing process Parquet in bounded batches.
 Raw preparation materializes a shuffled StringZilla tape, so budget for the input text and shuffle.
 
 PubChem fingerprint generation requires a JVM.
@@ -294,7 +295,11 @@ PubChem fingerprint generation requires a JVM.
 git lfs pull --include=usearchmolecules/cdk-2.2.jar
 uv run --locked --extra dev python -m usearchmolecules.prep_parquet --datasets pubchem
 uv run --locked --extra dev python -m usearchmolecules.prep_encode --datasets pubchem
+uv run --locked --extra dev python -m usearchmolecules.prep_sample --count 10000
 ```
+
+The CPU conformer producer can also write row-per-conformer staging shards.
+Use `--staging --remove-duplicates 1` to deduplicate those conformers by superposed RMSD before writing.
 
 Multiple passes over the finished shards then key every row and regroup the conformers:
 

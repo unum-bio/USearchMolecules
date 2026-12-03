@@ -23,11 +23,13 @@ import hashlib
 import os
 import random
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import accumulate, pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal, Self, cast, overload
 
 import numpy as np
@@ -179,6 +181,16 @@ def write_table(table: pa.Table, path_out: GraphPath) -> None:
         store_schema=True,
         use_dictionary=False,
     )
+
+
+@contextmanager
+def atomic_output(destination: str | os.PathLike[str]) -> Iterator[Path]:
+    """Publish a completed output on the destination's filesystem."""
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent, prefix=f".{destination.name}.") as directory:
+        temporary = Path(directory) / destination.name
+        yield temporary
+        temporary.replace(destination)
 
 
 @dataclass

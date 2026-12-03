@@ -19,196 +19,185 @@ Usage:
     uv run python -m usearchmolecules.prep_encode --datasets example
     uv run python -m usearchmolecules.prep_encode --datasets example --skip-cdk
     uv run python -m usearchmolecules.prep_encode --datasets example --processes 8
+
+Project: USearchMolecules
+File: usearchmolecules/prep_encode.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
 import argparse
 import logging
 import os
-from collections.abc import Callable
-from multiprocessing import Pool, Process, cpu_count
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from functools import partial
+from itertools import batched, chain
+from multiprocessing import get_context
+from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
-from usearchmolecules.dataset import is_fingerprint_shard, write_table
+from usearchmolecules.dataset import atomic_output, is_fingerprint_shard
 from usearchmolecules.to_fingerprint import (
+    MACCS_BYTES,
+    MORGAN_BYTES,
+    PUBCHEM_BYTES,
     smiles_to_maccs_ecfp4_fcfp4,
     smiles_to_pubchem,
 )
 
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
-
-# The column layout every subset is published with. Both augmentations append, so the order a
-# shard ends up in is the order the stages happened to run — which is not a property a published
-# schema should depend on. `normalize_column_order` settles it once, whatever ran first.
 FINGERPRINT_COLUMNS = ("smiles", "maccs", "ecfp4", "fcfp4", "pubchem")
+_RDKIT_FIELDS = tuple(
+    pa.field(name, pa.binary(width), nullable=False)
+    for name, width in (("maccs", MACCS_BYTES), ("ecfp4", MORGAN_BYTES), ("fcfp4", MORGAN_BYTES))
+)
+_CDK_FIELDS = (pa.field("pubchem", pa.binary(PUBCHEM_BYTES), nullable=False),)
+
+type EncodedBatch = tuple[tuple[list[bytes], ...], int]
+type EncodeBatch = Callable[[Sequence[str]], EncodedBatch]
+type Encoder = tuple[str, tuple[pa.Field, ...], EncodeBatch]
 
 
-def normalize_column_order(parquet_path: os.PathLike):
-    """Rewrite a shard so its columns sit in `FINGERPRINT_COLUMNS` order, if they do not already."""
-    table: pa.Table = pq.read_table(parquet_path)
-    present = [name for name in FINGERPRINT_COLUMNS if name in table.column_names]
-    extra = [name for name in table.column_names if name not in FINGERPRINT_COLUMNS]
-    wanted = present + extra
-    if wanted == table.column_names:
-        return
-    logger.info(f"Reordering columns of {parquet_path}")
-    write_table(table.select(wanted), parquet_path)
-
-
-def _rdkit_fingerprints(batch: list[str]) -> tuple[list[bytes], list[bytes], list[bytes]]:
-    """Fingerprint one batch of SMILES, substituting zeros for anything RDKit refuses."""
-    maccs_list, ecfp4_list, fcfp4_list = [], [], []
+def _rdkit_fingerprints(batch: Sequence[str]) -> tuple[tuple[list[bytes], ...], int]:
+    """Fingerprint a batch of SMILES, substituting zeros for inputs RDKit refuses."""
+    maccs, ecfp4, fcfp4 = [], [], []
     refused = 0
     for smiles in batch:
         try:
-            fingers = smiles_to_maccs_ecfp4_fcfp4(smiles)
-            maccs_list.append(fingers[0].tobytes())
-            ecfp4_list.append(fingers[1].tobytes())
-            fcfp4_list.append(fingers[2].tobytes())
-        except Exception:
-            maccs_list.append(bytes(21))
-            ecfp4_list.append(bytes(256))
-            fcfp4_list.append(bytes(256))
+            fingerprints = smiles_to_maccs_ecfp4_fcfp4(smiles)
+            maccs_bytes, ecfp4_bytes, fcfp4_bytes = (fingerprint.tobytes() for fingerprint in fingerprints)
+        except (TypeError, ValueError, RuntimeError):
+            maccs_bytes = bytes(MACCS_BYTES)
+            ecfp4_bytes = fcfp4_bytes = bytes(MORGAN_BYTES)
             refused += 1
-    return maccs_list, ecfp4_list, fcfp4_list, refused
+        maccs.append(maccs_bytes)
+        ecfp4.append(ecfp4_bytes)
+        fcfp4.append(fcfp4_bytes)
+    return (maccs, ecfp4, fcfp4), refused
 
 
-def augment_with_rdkit(parquet_path: os.PathLike, processes: int = 1):
-    meta = pq.read_metadata(parquet_path)
-    column_names: list[str] = meta.schema.names
-    if "maccs" in column_names and "ecfp4" in column_names and "fcfp4" in column_names:
-        return
+def _cdk_fingerprints(batch: Sequence[str]) -> tuple[tuple[list[bytes], ...], int]:
+    """Encode PubChem fingerprints, substituting zeros for inputs CDK refuses.
 
-    logger.info(f"Starting file {parquet_path}")
-    table: pa.Table = pq.read_table(parquet_path)
-    smiles_rows = table["smiles"].to_pylist()
-
-    if processes > 1:
-        stride = len(smiles_rows) // processes + 1
-        batches = [smiles_rows[start : start + stride] for start in range(0, len(smiles_rows), stride)]
-        with Pool(processes) as pool:
-            results = pool.map(_rdkit_fingerprints, batches)
-    else:
-        results = [_rdkit_fingerprints(smiles_rows)]
-
-    maccs_list = [value for result in results for value in result[0]]
-    ecfp4_list = [value for result in results for value in result[1]]
-    fcfp4_list = [value for result in results for value in result[2]]
-    refused = sum(result[3] for result in results)
-    share = 100.0 * refused / max(1, len(maccs_list))
-    if share > 1.0:
-        logger.warning(f"RDKit refused {refused:,} of {len(maccs_list):,} molecules ({share:.1f}%) in {parquet_path}")
-    if refused == len(maccs_list):
-        raise RuntimeError(f"every molecule in {parquet_path} was refused; the fingerprint columns would be all zeros")
-
-    maccs_list = pa.array(maccs_list, pa.binary(21))
-    ecfp4_list = pa.array(ecfp4_list, pa.binary(256))
-    fcfp4_list = pa.array(fcfp4_list, pa.binary(256))
-    maccs_field = pa.field("maccs", pa.binary(21), nullable=False)
-    ecfp4_field = pa.field("ecfp4", pa.binary(256), nullable=False)
-    fcfp4_field = pa.field("fcfp4", pa.binary(256), nullable=False)
-
-    table = table.append_column(maccs_field, maccs_list)
-    table = table.append_column(ecfp4_field, ecfp4_list)
-    table = table.append_column(fcfp4_field, fcfp4_list)
-    write_table(table, parquet_path)
-
-
-def _cdk_fingerprints(batch: list[str]) -> tuple[list[bytes], int]:
-    """PubChem-fingerprint one batch of SMILES, and count what CDK refused.
-
-    A refused molecule is stored as zeros, which is the right answer for a handful and a silent
-    catastrophe for all of them. The count is what tells those two apart.
+    The refusal count lets the shard writer reject a run that encoded no molecules.
     """
+    from jpype import JException  # type: ignore[import-untyped]
+
     values, refused = [], 0
     for smiles in batch:
         try:
-            fingers = smiles_to_pubchem(smiles)
-            values.append(fingers[0].tobytes())
-        except Exception:
-            values.append(bytes(111))
+            values.append(smiles_to_pubchem(smiles)[0].tobytes())
+        except (TypeError, ValueError, JException):
+            values.append(bytes(PUBCHEM_BYTES))
             refused += 1
-    return values, refused
+    return (values,), refused
 
 
-def augment_with_cdk(parquet_path: os.PathLike, processes: int = 1):
-    meta = pq.read_metadata(parquet_path)
-    column_names: list[str] = meta.schema.names
-    if "pubchem" in column_names:
+_RDKIT = ("RDKit", _RDKIT_FIELDS, _rdkit_fingerprints)
+_CDK = ("CDK", _CDK_FIELDS, _cdk_fingerprints)
+
+
+def _encode_shard(
+    path: str | os.PathLike[str],
+    encoders: tuple[Encoder, ...] = (),
+    *,
+    normalize: bool = False,
+    processes: int = 1,
+) -> None:
+    original = pq.read_schema(path)
+    existing = set(original.names)
+    fields = list(original)
+    pending = []
+    for name, encoder_fields, encode in encoders:
+        missing = [(index, field) for index, field in enumerate(encoder_fields) if field.name not in existing]
+        if missing:
+            pending.append((name, encode, missing))
+            fields.extend(field for _, field in missing)
+    if normalize:
+        positions = {name: index for index, name in enumerate(FINGERPRINT_COLUMNS)}
+        fields.sort(key=lambda field: positions.get(field.name, len(positions)))
+    schema = pa.schema(fields, metadata=original.metadata)
+    if schema.equals(original, check_metadata=True):
         return
 
-    logger.info(f"Starting file {parquet_path}")
-    table: pa.Table = pq.read_table(parquet_path)
-    smiles_rows = table["smiles"].to_pylist()
-    if processes > 1:
-        stride = len(smiles_rows) // processes + 1
-        batches = [smiles_rows[start : start + stride] for start in range(0, len(smiles_rows), stride)]
-        with Pool(processes) as pool:
-            results = pool.map(_cdk_fingerprints, batches)
-    else:
-        results = [_cdk_fingerprints(smiles_rows)]
-    pubchem_list = [value for result in results for value in result[0]]
-    refused = sum(result[1] for result in results)
+    refused = dict.fromkeys((name for name, _, _ in pending), 0)
+    workers = max(1, processes)
+    with atomic_output(path) as temporary, pq.ParquetFile(path) as source, ExitStack() as stack:
+        dispatch: Callable[[EncodeBatch, Iterable[Sequence[str]]], Iterator[EncodedBatch]] = map
+        if pending and workers > 1:
+            pool = stack.enter_context(ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")))
+            dispatch = pool.map
+        writer = stack.enter_context(pq.ParquetWriter(temporary, schema, write_statistics=False, use_dictionary=False))
+        for batch in source.iter_batches():
+            if not pending:
+                writer.write_batch(batch.select(schema.names))
+                continue
+            columns = dict(zip(batch.schema.names, batch.columns, strict=True))
+            smiles = columns["smiles"].to_pylist()
+            chunk_size = max(1, -(-len(smiles) // workers))
+            for name, encode, outputs in pending:
+                chunks = list(dispatch(encode, batched(smiles, chunk_size)))
+                refused[name] += sum(count for _, count in chunks)
+                for index, field in outputs:
+                    values = chain.from_iterable(chunk_columns[index] for chunk_columns, _ in chunks)
+                    columns[field.name] = pa.array(values, type=field.type)
+            writer.write_batch(pa.RecordBatch.from_arrays([columns[name] for name in schema.names], schema=schema))
 
-    share = 100.0 * refused / max(1, len(pubchem_list))
-    if share > 1.0:
-        logger.warning(f"CDK refused {refused:,} of {len(pubchem_list):,} molecules ({share:.1f}%) in {parquet_path}")
-    else:
-        logger.info(f"CDK refused {refused:,} of {len(pubchem_list):,} molecules ({share:.2f}%)")
-    if refused == len(pubchem_list):
-        raise RuntimeError(f"every molecule in {parquet_path} was refused; the PubChem column would be all zeros")
+        total = source.metadata.num_rows
+        for name, count in refused.items():
+            if total and total == count:
+                raise RuntimeError(f"{name} refused every molecule in {path}")
+            if total and count / total > 0.01:
+                logger.warning("%s refused %s of %s molecules in %s", name, count, total, path)
 
-    pubchem_list = pa.array(pubchem_list, pa.binary(111))
-    pubchem_field = pa.field("pubchem", pa.binary(111), nullable=False)
 
-    table = table.append_column(pubchem_field, pubchem_list)
-    write_table(table, parquet_path)
+def normalize_column_order(parquet_path: str | os.PathLike[str]) -> None:
+    """Order fingerprint columns by `FINGERPRINT_COLUMNS` and preserve other fields."""
+    _encode_shard(parquet_path, normalize=True)
+
+
+def augment_with_rdkit(parquet_path: str | os.PathLike[str], processes: int = 1) -> None:
+    """Write missing RDKit fingerprint columns."""
+    _encode_shard(parquet_path, (_RDKIT,), processes=processes)
+
+
+def augment_with_cdk(parquet_path: str | os.PathLike[str], processes: int = 1) -> None:
+    """Write a missing PubChem fingerprint column."""
+    _encode_shard(parquet_path, (_CDK,), processes=processes)
 
 
 def augment_parquets_shard(
-    parquet_dir: os.PathLike,
-    augmentation: Callable,
+    parquet_dir: str | os.PathLike[str],
+    augmentation: Callable[[Path], None],
     shard_index: int,
     shards_count: int,
-):
-    filenames: list[str] = sorted(f for f in os.listdir(parquet_dir) if is_fingerprint_shard(f))
-    files_count = len(filenames)
-    try:
-        for file_idx in range(shard_index, files_count, shards_count):
-            try:
-                filename = filenames[file_idx]
-                augmentation(os.path.join(parquet_dir, filename))
-                logger.info(f"Augmented shard {filename}. Process # {shard_index} / {shards_count}")
-            except KeyboardInterrupt as e:
-                raise e
-
-    except KeyboardInterrupt as e:
-        logger.info(f"Stopping shard {shard_index} / {shards_count}")
-        raise e
+) -> None:
+    directory = Path(parquet_dir)
+    paths = sorted(path for path in directory.iterdir() if is_fingerprint_shard(path.name))
+    for path in paths[shard_index::shards_count]:
+        augmentation(path)
 
 
 def augment_parquet_shards(
-    parquet_dir: os.PathLike,
-    augmentation: Callable,
+    parquet_dir: str | os.PathLike[str],
+    augmentation: Callable[[Path], None],
     processes: int = 1,
-):
-    if processes > 1:
-        process_pool = []
-        for i in range(processes):
-            p = Process(
-                target=augment_parquets_shard,
-                args=(parquet_dir, augmentation, i, processes),
-            )
-            p.start()
-            process_pool.append(p)
-
-        for p in process_pool:
-            p.join()
-    else:
-        augment_parquets_shard(parquet_dir, augmentation, 0, 1)
+) -> None:
+    directory = Path(parquet_dir)
+    paths = sorted(path for path in directory.iterdir() if is_fingerprint_shard(path.name))
+    workers = min(processes, len(paths))
+    if workers <= 1:
+        for path in paths:
+            augmentation(path)
+        return
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+        for path, _ in zip(paths, pool.map(augmentation, paths), strict=True):
+            logger.info("Augmented shard %s", path.name)
 
 
 main_epilog = """
@@ -227,10 +216,10 @@ Examples:
 """
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> int:
     """Main entry point with CLI argument parsing."""
     parser = argparse.ArgumentParser(
-        description="Step 2/5: Add molecular fingerprints to Parquet files",
+        description="Add molecular fingerprints to Parquet files",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=main_epilog,
     )
@@ -250,55 +239,26 @@ def main():
     parser.add_argument(
         "--processes",
         type=int,
-        default=max(cpu_count() - 4, 1),
-        help=f"Number of parallel processes (default: {max(cpu_count() - 4, 1)})",
+        default=max((os.cpu_count() or 1) - 4, 1),
+        help="Number of parallel shard workers",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.processes < 1:
+        parser.error("--processes must be positive")
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 
-    logger.info("Adding molecular fingerprints to Parquet files")
-    logger.info(f"Datasets: {', '.join(args.datasets)} | Processes: {args.processes} | Skip CDK: {args.skip_cdk}")
-
+    encoders = (_RDKIT,) if args.skip_cdk else (_RDKIT, _CDK)
+    encode = partial(_encode_shard, encoders=encoders, normalize=True)
     for dataset in args.datasets:
-        parquet_dir = f"data/{dataset}/parquet"
-        if not os.path.exists(parquet_dir):
-            logger.warning(f"Skipping {dataset}: directory {parquet_dir} not found")
+        directory = Path("data") / dataset / "parquet"
+        if not directory.is_dir():
+            logger.warning("Skipping %s: directory %s is missing", dataset, directory)
             continue
-
-        logger.info("")
-        logger.info(f"Processing dataset: {dataset}")
-
-        try:
-            shard_names = sorted(f for f in os.listdir(parquet_dir) if is_fingerprint_shard(f))
-            by_row = len(shard_names) < args.processes
-            if by_row:
-                # Fewer shards than cores. One shard per process would leave most of the machine
-                # idle, and a single-shard dataset would encode on one core, so spread the rows.
-                logger.info(f"{len(shard_names)} shards under {args.processes} processes, splitting rows instead")
-
-            def run(label: str, augmentation):
-                logger.info(label)
-                if by_row:
-                    for filename in shard_names:
-                        augmentation(os.path.join(parquet_dir, filename), args.processes)
-                else:
-                    augment_parquet_shards(parquet_dir, augmentation, args.processes)
-
-            run("Adding MACCS, ECFP4, FCFP4 fingerprints (RDKit)...", augment_with_rdkit)
-            if not args.skip_cdk:
-                run("Adding PubChem fingerprints (CDK)...", augment_with_cdk)
-
-            logger.info("Settling column order...")
-            augment_parquet_shards(parquet_dir, normalize_column_order, args.processes)
-
-            logger.info(f"✓ Successfully processed {dataset}")
-        except Exception as e:
-            logger.error(f"✗ Failed to process {dataset}: {e}", exc_info=True)
-            raise
-
-    logger.info("")
-    logger.info("Completed!")
+        logger.info("Encoding %s", dataset)
+        augment_parquet_shards(directory, encode, args.processes)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

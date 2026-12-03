@@ -4,8 +4,8 @@ Converts raw molecular datasets from various sources into standardized Parquet f
 with up to 1 million molecules per shard for efficient parallel processing.
 
 Input:
-    - PubChem: CID-SMILES.gz (tab-delimited, CID + SMILES)
-    - GDB13: gdb13.tgz (13 .smi files)
+    - PubChem: unpacked CID-SMILES (tab-delimited, CID + SMILES)
+    - GDB13: 13 .smi files unpacked from gdb13.tgz
     - Enamine REAL: *.cxsmiles.bz2 (extended SMILES with metadata)
 
 The `example` subset is drawn from the three above rather than converted from a raw
@@ -19,28 +19,37 @@ Usage:
     uv run python -m usearchmolecules.prep_parquet
     uv run python -m usearchmolecules.prep_parquet --datasets pubchem
     uv run python -m usearchmolecules.prep_parquet --datasets pubchem --processes 8
+
+Project: USearchMolecules
+File: usearchmolecules/prep_parquet.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
 import argparse
+import bz2
 import logging
 import os
-from collections.abc import Callable
+import shutil
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from multiprocessing import Process, cpu_count
+from itertools import batched
+from pathlib import Path
 
-import pyarrow as pa
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 from stringzilla import File, String, Strings
 
-from usearchmolecules.dataset import SEED, SHARD_SIZE, shard_name, write_table
+from usearchmolecules.dataset import BATCH_SIZE, SEED, SHARD_SIZE, atomic_output, shard_name
 
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class RawDataset:
     lines: Strings
-    extractor: Callable
+    extractor: Callable[[str], str | None]
 
     def count_lines(self) -> int:
         return len(self.lines)
@@ -72,12 +81,14 @@ def _shuffled_lines(paths: list[str]) -> Strings:
         return String(File(paths[0])).splitlines().shuffled(SEED)
     chunks = []
     for path in paths:
-        text = str(String(File(path)))
-        chunks.append(text if text.endswith("\n") else text + "\n")
-    return String("".join(chunks)).splitlines().shuffled(SEED)
+        content = str(String(File(path)))
+        chunks.append(content if content.endswith("\n") else content + "\n")
+    merged = "".join(chunks)
+    chunks.clear()
+    return String(merged).splitlines().shuffled(SEED)
 
 
-def pubchem(directory: os.PathLike, filename: str = "CID-SMILES") -> RawDataset:
+def pubchem(directory: str | os.PathLike[str], filename: str = "CID-SMILES") -> RawDataset:
     """Load PubChem CID-SMILES, keeping the tab-delimited SMILES field, shuffled by SEED."""
     lines = _shuffled_lines([os.path.join(directory, filename)])
 
@@ -90,7 +101,7 @@ def pubchem(directory: os.PathLike, filename: str = "CID-SMILES") -> RawDataset:
     return RawDataset(lines=lines, extractor=extractor)
 
 
-def gdb13(directory: os.PathLike) -> RawDataset:
+def gdb13(directory: str | os.PathLike[str]) -> RawDataset:
     """Load the 13 GDB13 .smi files into one shuffled tape."""
     lines = _shuffled_lines([os.path.join(directory, f"{i}.smi") for i in range(1, 14)])
 
@@ -101,7 +112,7 @@ def gdb13(directory: os.PathLike) -> RawDataset:
     return RawDataset(lines=lines, extractor=extractor)
 
 
-def real(directory: os.PathLike):
+def real(directory: str | os.PathLike[str]) -> RawDataset:
     """Enamine REAL dataset only requires both cleanup and concatenating
 
     This dataset is so large, that we split the process into a few steps.
@@ -126,39 +137,32 @@ def real(directory: os.PathLike):
         "Enamine_REAL_HAC_29_38_988M_Part_2_CXSMILES",
     ]
 
-    # Decompress all the files
+    directory = Path(directory)
     for filename in filenames:
-        has_archive = os.path.exists(os.path.join(directory, filename + ".cxsmiles.bz2"))
-        has_decompressed = os.path.exists(os.path.join(directory, filename + ".cxsmiles"))
-        if has_decompressed or not has_archive:
+        archive = directory / (filename + ".cxsmiles.bz2")
+        decompressed = directory / (filename + ".cxsmiles")
+        destination = directory / (filename + ".smiles")
+        if destination.exists():
             continue
+        if not decompressed.exists():
+            logger.info("Decompressing %s", archive.name)
+            with (
+                atomic_output(decompressed) as temporary,
+                bz2.open(archive, "rb") as compressed,
+                temporary.open("wb") as output,
+            ):
+                shutil.copyfileobj(compressed, output, length=1 << 20)
 
-        print(f"Will decompress {filename}.bz2, may take a while...")
-        decompress = f"pbzip2 -d data/real/{filename}.cxsmiles.bz2"
-        os.system(decompress)
-
-    # Wipe metadata
-    for filename in filenames:
-        has_decompressed = os.path.exists(os.path.join(directory, filename + ".cxsmiles"))
-        has_wiped = os.path.exists(os.path.join(directory, filename + ".smiles"))
-        if has_wiped or not has_decompressed:
-            continue
-
-        logger.info(f"Loading dataset: {filename}")
-        file_lines = String(File(os.path.join(directory, filename))).splitlines()
-        logger.info(f"Loaded dataset: {filename}")
-        logger.info(f"Will filter {len(file_lines):,} lines in: {filename}")
-
-        count_preserved = 0
-        with open(os.path.join(directory, filename + ".smiles"), "w") as file_smiles:
-            for line in file_lines[1:]:
-                tab_offset = line.find("\t")
-                if tab_offset > 1:
-                    file_smiles.write(str(line)[:tab_offset] + "\n")
-                    count_preserved += 1
-                    if count_preserved % 100_000_000 == 0:
-                        logger.info(f"Passed {count_preserved:,} lines from {filename}")
-        logger.info(f"Kept {count_preserved:,} lines from {filename}")
+        with (
+            atomic_output(destination) as temporary,
+            decompressed.open("rb") as source,
+            temporary.open("wb") as output,
+        ):
+            next(source, None)
+            for line in source:
+                smiles, tab, _ = line.partition(b"\t")
+                if tab and len(smiles) > 1:
+                    output.write(smiles + b"\n")
 
     lines = _shuffled_lines([os.path.join(directory, filename + ".smiles") for filename in filenames])
     logger.info(f"Loaded {len(lines):,} molecules across {len(filenames)} files")
@@ -171,79 +175,48 @@ def real(directory: os.PathLike):
 
 def export_parquet_shard(
     dataset: RawDataset,
-    directory: os.PathLike,
+    directory: str | os.PathLike[str],
     shard_index: int,
     shards_count: int,
     rows_per_part: int = SHARD_SIZE,
-):
+) -> None:
     os.makedirs(os.path.join(directory, "parquet"), exist_ok=True)
+    lines_count = dataset.count_lines()
+    schema = pa.schema([pa.field("smiles", pa.string(), nullable=False)])
+    for start_row in range(shard_index * rows_per_part, lines_count, shards_count * rows_per_part):
+        end_row = start_row + rows_per_part
+        path_out = Path(shard_name(directory, start_row, end_row, "parquet"))
+        if path_out.exists():
+            logger.info("Skipping existing shard: %s", path_out)
+            continue
 
-    try:
-        lines_count = dataset.count_lines()
-        first_epoch_offset = shard_index * rows_per_part
-        epoch_size = shards_count * rows_per_part
-
-        for start_row in range(first_epoch_offset, lines_count, epoch_size):
-            end_row = start_row + rows_per_part
-
-            rows_and_smiles = dataset.smiles_slice(start_row, rows_per_part)
-            path_out = shard_name(directory, start_row, end_row, "parquet")
-            if os.path.exists(path_out):
-                logger.info(f"Skipping existing shard: {path_out}")
-                continue
-
-            try:
-                dicts = []
-                for _, smiles in rows_and_smiles:
-                    try:
-                        dicts.append({"smiles": smiles})
-                    except Exception:
-                        continue
-
-                schema = pa.schema([pa.field("smiles", pa.string(), nullable=False)])
-                table = pa.Table.from_pylist(dicts, schema=schema)
-                write_table(table, path_out)
-
-            except KeyboardInterrupt as e:
-                raise e
-
-            shard_description = (
-                f"Molecules {start_row:,}-{end_row:,} / {lines_count:,}. Process # {shard_index} / {shards_count}"
-            )
-
-            logger.info(f"Completed {shard_description}")
-
-    except KeyboardInterrupt as e:
-        logger.info(f"Stopping shard {shard_index} / {shards_count}")
-        raise e
+        rows = (smiles for row in range(start_row, min(end_row, lines_count)) if (smiles := dataset.smiles(row)))
+        with (
+            atomic_output(path_out) as temporary,
+            pq.ParquetWriter(temporary, schema, write_statistics=False, use_dictionary=False) as writer,
+        ):
+            for batch in batched(rows, BATCH_SIZE):
+                writer.write_batch(pa.record_batch([pa.array(batch, type=pa.string())], schema=schema))
+        logger.info("Completed molecules %s-%s / %s", start_row, end_row, lines_count)
 
 
 def export_parquet_shards(
     dataset: RawDataset,
-    directory: os.PathLike,
+    directory: str | os.PathLike[str],
     processes: int = 1,
-):
+) -> None:
     dataset_size = dataset.count_lines()
-    logger.info(f"Loaded {dataset_size:,} lines")
-    logger.info(f"First one is {dataset.smiles(0)!s}")
-    logger.info(f"Mid one is {dataset.smiles(dataset_size // 2)!s}")
-    logger.info(f"Last one is {dataset.smiles(dataset_size - 1)!s}")
+    logger.info("Loaded %s lines", f"{dataset_size:,}")
+    workers = min(processes, -(-dataset_size // SHARD_SIZE))
+    if workers <= 1:
+        export_parquet_shard(dataset, directory, 0, 1)
+        return
 
-    os.makedirs(directory, exist_ok=True)
-    if processes > 1:
-        process_pool = []
-        for i in range(processes):
-            p = Process(
-                target=export_parquet_shard,
-                args=(dataset, directory, i, processes, SHARD_SIZE),
-            )
-            p.start()
-            process_pool.append(p)
-
-        for p in process_pool:
-            p.join()
-    else:
-        export_parquet_shard(dataset, directory, 0, 1, SHARD_SIZE)
+    # The shuffled StringZilla tape stays shared in one process.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = [pool.submit(export_parquet_shard, dataset, directory, index, workers) for index in range(workers)]
+        for task in tasks:
+            task.result()
 
 
 main_epilog = """
@@ -252,17 +225,17 @@ Examples:
   uv run python -m usearchmolecules.prep_parquet
 
   # Process specific dataset
-  uv run python -m usearchmolecules.prep_parquet --datasets example
+  uv run python -m usearchmolecules.prep_parquet --datasets pubchem
 
   # Use specific number of processes
   uv run python -m usearchmolecules.prep_parquet --processes 16
 """
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> int:
     """Main entry point with CLI argument parsing."""
     parser = argparse.ArgumentParser(
-        description="Step 1/5: Convert raw molecular datasets to Parquet shards",
+        description="Convert raw molecular datasets to Parquet shards",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=main_epilog,
     )
@@ -277,41 +250,31 @@ def main():
     parser.add_argument(
         "--processes",
         type=int,
-        default=max(cpu_count() - 4, 1),
-        help=f"Number of parallel processes (default: {max(cpu_count() - 4, 1)})",
+        default=max((os.cpu_count() or 1) - 4, 1),
+        help="Number of parallel shard writers",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.processes < 1:
+        parser.error("--processes must be positive")
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 
     logger.info("Converting raw datasets to Parquet")
     logger.info(f"Datasets: {', '.join(args.datasets)} | Processes: {args.processes}")
 
-    dataset_loaders = {
-        "pubchem": lambda: pubchem("data/pubchem"),
-        "gdb13": lambda: gdb13("data/gdb13"),
-        "real": lambda: real("data/real"),
-    }
+    dataset_loaders: dict[str, Callable[[Path], RawDataset]] = {"pubchem": pubchem, "gdb13": gdb13, "real": real}
 
     for dataset_name in args.datasets:
-        dataset_path = f"data/{dataset_name}"
-        if not os.path.exists(dataset_path):
-            logger.warning(f"Skipping {dataset_name}: directory {dataset_path} not found")
+        dataset_path = Path("data") / dataset_name
+        if not dataset_path.is_dir():
+            logger.warning("Skipping %s: directory %s is missing", dataset_name, dataset_path)
             continue
+        logger.info("Converting %s", dataset_name)
+        dataset = dataset_loaders[dataset_name](dataset_path)
+        export_parquet_shards(dataset, dataset_path, args.processes)
 
-        logger.info("")
-        logger.info(f"Processing dataset: {dataset_name}")
-
-        try:
-            dataset = dataset_loaders[dataset_name]()
-            export_parquet_shards(dataset, dataset_path, args.processes)
-            logger.info(f"✓ Successfully processed {dataset_name}")
-        except Exception as e:
-            logger.error(f"✗ Failed to process {dataset_name}: {e}", exc_info=True)
-            raise
-
-    logger.info("")
-    logger.info("Completed!")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

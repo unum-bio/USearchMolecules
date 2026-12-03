@@ -20,29 +20,38 @@ Usage:
     uv run python -m usearchmolecules.prep_sample
     uv run python -m usearchmolecules.prep_sample --count 1000000
     uv run python -m usearchmolecules.prep_sample --sources pubchem gdb13
+
+Project: USearchMolecules
+File: usearchmolecules/prep_sample.py
+Author: Ash Vardanian
+Date: August 22, 2026
 """
 
 import argparse
-import glob
 import logging
 import os
 import random
 import re
 import shutil
 from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from itertools import batched
+from pathlib import Path
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from numpy.typing import NDArray
 
-from usearchmolecules.dataset import SEED, SHARD_SIZE, shard_name, write_table
+from usearchmolecules.dataset import BATCH_SIZE, SEED, SHARD_SIZE, atomic_output, shard_name
 
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
 # Elements MMFF94 can type. Anything else lands in the `off_mmff_element` bucket.
-MMFF_ELEMENTS = frozenset("H C N O F Si P S Cl Br I Fe Zn Na K Ca Mg Cu Li".split())
+MMFF_ELEMENTS = frozenset(
+    ("H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "I", "Fe", "Zn", "Na", "K", "Ca", "Mg", "Cu", "Li")
+)
 
 # Atom counts either side of the pipeline's dispatch tiers, where kernel sizing changes.
 ATOM_BIN_EDGES = frozenset({16, 17, 32, 33, 48, 49, 64, 65, 80, 81, 96, 97, 112, 113, 127, 128, 129})
@@ -57,59 +66,112 @@ RING_CLOSURE = re.compile(r"[%\d]")
 # region Candidate Pool
 
 
-def iter_candidate_blocks(source: str, target_molecules: int, row_group_stride: int, rng: random.Random):
-    """Yield one block per row group, spread evenly across the subset's shards.
+type CandidateBlock = tuple[list[str], NDArray[np.int32], NDArray[np.int32], NDArray[np.float32], str, int]
 
-    Reading shards in order until the pool fills would cover only the head of the list, which is one
-    deposition batch rather than a sample, so the groups to read are chosen first. Blocks rather than
-    rows keeps the `usrcat` column out of Python objects.
-    """
 
-    root = os.path.join("data", source, "parquet")
-    paths = sorted(glob.glob(os.path.join(root, "*.3D.parquet")))
-    if not paths:
-        logger.warning(f"{source}: no conformer shards under {root}")
-        return
+def _smiles_span(path: Path, start: int, count: int) -> pa.ChunkedArray:
+    """Read the 2D rows covering a 3D row group, even when group boundaries differ."""
+    with pq.ParquetFile(path) as source:
+        if start + count > source.metadata.num_rows:
+            raise ValueError(f"Unaligned fingerprint and conformer shards at {path}")
+        chunks = []
+        dtype = source.schema_arrow.field("smiles").type
+        for group in range(source.num_row_groups):
+            group_rows = source.metadata.row_group(group).num_rows
+            if start >= group_rows:
+                start -= group_rows
+                continue
+            smiles = source.read_row_group(group, columns=["smiles"])["smiles"].slice(start, count)
+            chunks.extend(smiles.chunks)
+            count -= len(smiles)
+            if count == 0:
+                break
+            start = 0
+    return pa.chunked_array(chunks, type=dtype)
 
-    probe = pq.ParquetFile(paths[0])
-    per_group = max(1, probe.metadata.num_rows // max(1, probe.metadata.num_row_groups) // 3)
-    groups_needed = max(1, -(-target_molecules // per_group))
 
-    plan: list[tuple[str, int]] = []
+def _sample_row_groups(
+    paths: list[Path], target_molecules: int, row_group_stride: int, rng: random.Random
+) -> list[tuple[Path, int]]:
+    """Spread selected row groups across the source shards."""
+    with pq.ParquetFile(paths[0]) as probe:
+        per_group = probe.metadata.num_rows // max(1, probe.num_row_groups)
+        if "conformer_index" in probe.schema_arrow.names:
+            per_group //= 3
+    groups_needed = max(1, -(-target_molecules // max(1, per_group)))
+
+    plan: list[tuple[Path, int]] = []
     if groups_needed <= len(paths):
         step = len(paths) / groups_needed
         for index in range(groups_needed):
-            path = paths[min(len(paths) - 1, int(index * step))]
-            count = pq.ParquetFile(path).metadata.num_row_groups
-            plan.append((path, rng.randrange(count)))
-    else:
-        per_shard = -(-groups_needed // len(paths))
-        for path in paths:
-            count = pq.ParquetFile(path).metadata.num_row_groups
-            for offset in range(0, min(count, per_shard * row_group_stride), row_group_stride):
-                plan.append((path, offset))
-    logger.info(f"{source}: reading {len(plan):,} row groups across {len({p for p, _ in plan}):,} of {len(paths):,} shards")
+            path = paths[int(index * step)]
+            count = pq.read_metadata(path).num_row_groups
+            if count:
+                plan.append((path, rng.randrange(count)))
+        return plan
 
-    columns = ["smiles", "conformer_index", "status", "n_heavy_atoms", "n_atoms", "usrcat"]
+    per_shard = -(-groups_needed // len(paths))
+    for path in paths:
+        count = pq.read_metadata(path).num_row_groups
+        stop = min(count, per_shard * row_group_stride)
+        plan.extend((path, group) for group in range(0, stop, row_group_stride))
+    return plan
+
+
+def iter_candidate_blocks(
+    source: str, target_molecules: int, row_group_stride: int, rng: random.Random
+) -> Iterator[CandidateBlock]:
+    """Yield one batch of shape vectors and SMILES per selected Parquet row group."""
+    root = Path("data") / source / "parquet"
+    paths = sorted(root.glob("*.3D.parquet"))
+    if not paths:
+        logger.warning("%s: no conformer shards under %s", source, root)
+        return
+
+    plan = _sample_row_groups(paths, target_molecules, row_group_stride, rng)
+    logger.info("%s: reading %s row groups across %s shards", source, len(plan), len({p for p, _ in plan}))
+
+    columns = ["n_heavy_atoms", "n_atoms", "usrcat"]
     for path, group in plan:
-        table = pq.ParquetFile(path).read_row_group(group, columns=columns)
-        keep = pc.and_(pc.equal(table["conformer_index"], 0), pc.equal(table["status"], 0))
-        # A `success` row always carries its shape vector, but the flatten below would silently
-        # misalign every later row if one ever did not.
-        keep = pc.and_(keep, pc.is_valid(table["usrcat"]))
-        table = table.filter(keep)
-        if table.num_rows == 0:
+        with pq.ParquetFile(path) as conformers:
+            legacy = "conformer_index" in conformers.schema_arrow.names
+            fields = [*columns, "smiles", "conformer_index", "status"] if legacy else columns
+            table = conformers.read_row_group(group, columns=fields)
+            if not legacy:
+                row_start = sum(conformers.metadata.row_group(index).num_rows for index in range(group))
+
+        vectors = table["usrcat"]
+        if legacy:
+            names = table["smiles"]
+            keep = pc.and_(pc.equal(table["conformer_index"], 0), pc.equal(table["status"], 0))
+        else:
+            path_2d = path.with_name(path.name.removesuffix(".3D.parquet") + ".parquet")
+            names = _smiles_span(path_2d, row_start, table.num_rows)
+            keep = pc.greater(pc.list_value_length(vectors), 0)
+
+        for column in (vectors, names, table["n_heavy_atoms"], table["n_atoms"]):
+            keep = pc.and_(keep, pc.is_valid(column))
+        names = names.filter(keep)
+        heavy = table["n_heavy_atoms"].filter(keep)
+        atoms = table["n_atoms"].filter(keep)
+        vectors = vectors.filter(keep)
+        if not legacy and len(vectors):
+            vectors = pc.list_element(vectors, 0)
+            valid = pc.is_valid(vectors)
+            names, heavy, atoms, vectors = (pc.filter(column, valid) for column in (names, heavy, atoms, vectors))
+        if not len(vectors):
             continue
-        vectors = np.asarray(table["usrcat"].combine_chunks().flatten(), dtype=np.float32)
-        if vectors.size != table.num_rows * 60:
-            logger.warning(f"{source}: {os.path.basename(path)} group {group} has ragged usrcat, skipped")
+
+        values = np.asarray(pc.list_flatten(vectors), dtype=np.float32)
+        if values.size != len(vectors) * 60:
+            logger.warning("%s: %s group %s has invalid USRCAT vectors", source, path.name, group)
             continue
         yield (
-            table["smiles"].to_pylist(),
-            np.asarray(table["n_heavy_atoms"], dtype=np.int32),
-            np.asarray(table["n_atoms"], dtype=np.int32),
-            vectors.reshape(table.num_rows, 60),
-            path,
+            names.to_pylist(),
+            np.asarray(heavy, dtype=np.int32),
+            np.asarray(atoms, dtype=np.int32),
+            values.reshape(-1, 60),
+            str(path),
             group,
         )
 
@@ -170,8 +232,9 @@ def rarity_buckets(smiles: str, heavy_atoms: int | None, total_atoms: int | None
     return buckets
 
 
-def shape_bucket_keys(vectors: np.ndarray, budget: int, max_components: int, divisions: int,
-                      rng: random.Random) -> np.ndarray:
+def shape_bucket_keys(
+    vectors: np.ndarray, budget: int, max_components: int, divisions: int, rng: random.Random
+) -> np.ndarray:
     """Quantize USRCAT vectors onto a coarse grid over their leading principal components.
 
     Farthest-point selection is quadratic and out of reach at this scale; a grid spreads the draw in
@@ -186,7 +249,7 @@ def shape_bucket_keys(vectors: np.ndarray, budget: int, max_components: int, div
     _, _, basis = np.linalg.svd(sample - center, full_matrices=False)
     basis = basis[:max_components]
 
-    projected = (vectors.astype(np.float32) - center) @ basis.T
+    projected = (vectors.astype(np.float32, copy=False) - center) @ basis.T
     target_cells = max(1024, budget // 4)
 
     keys = np.zeros(len(projected), dtype=np.int64)
@@ -212,7 +275,7 @@ def shape_bucket_keys(vectors: np.ndarray, budget: int, max_components: int, div
 # region Selection
 
 
-def draw_round_robin(buckets: dict, budget: int, rng: random.Random) -> list[int]:
+def draw_round_robin[Key: (int, str)](buckets: dict[Key, list[int]], budget: int, rng: random.Random) -> list[int]:
     """Take from every bucket in turn until the budget is met, so a rare bucket weighs as much as a common one."""
 
     order = sorted(buckets)
@@ -235,7 +298,9 @@ def draw_round_robin(buckets: dict, budget: int, rng: random.Random) -> list[int
     return taken
 
 
-def select_from_source(source: str, budget: int, arguments, rng: random.Random) -> list[str]:
+def select_from_source(
+    source: str, budget: int, arguments: argparse.Namespace, rng: random.Random
+) -> list[tuple[str, str, int]]:
     """Draw `budget` molecules from one subset, half by shape spread and half by structural rarity."""
 
     smiles: list[str] = []
@@ -253,16 +318,12 @@ def select_from_source(source: str, budget: int, arguments, rng: random.Random) 
         room = pool_ceiling - len(smiles)
         if room <= 0:
             break
-        if len(block_smiles) > room:
-            block_smiles = block_smiles[:room]
-            block_heavy = block_heavy[:room]
-            block_atoms = block_atoms[:room]
-            block_vectors = block_vectors[:room]
-        smiles.extend(block_smiles)
-        heavy_blocks.append(block_heavy)
-        atom_blocks.append(block_atoms)
-        vector_blocks.append(block_vectors)
-        origin_blocks.append(np.full(len(block_smiles), len(origins), dtype=np.int32))
+        take = min(room, len(block_smiles))
+        smiles.extend(block_smiles[:take])
+        heavy_blocks.append(block_heavy[:take])
+        atom_blocks.append(block_atoms[:take])
+        vector_blocks.append(block_vectors[:take])
+        origin_blocks.append(np.full(take, len(origins), dtype=np.int32))
         origins.append((block_path, block_group))
     if not smiles:
         return []
@@ -290,8 +351,7 @@ def select_from_source(source: str, budget: int, arguments, rng: random.Random) 
     remaining = np.array([index for index in range(len(smiles)) if index not in chosen], dtype=np.int64)
     shape_pool: dict[int, list[int]] = defaultdict(list)
     if len(remaining):
-        keys = shape_bucket_keys(vectors[remaining], shape_budget, arguments.components,
-                                 arguments.divisions, rng)
+        keys = shape_bucket_keys(vectors[remaining], shape_budget, arguments.components, arguments.divisions, rng)
         for position, key in enumerate(keys):
             shape_pool[int(key)].append(int(remaining[position]))
         logger.info(f"{source}: {len(shape_pool):,} occupied shape cells")
@@ -308,25 +368,32 @@ def select_from_source(source: str, budget: int, arguments, rng: random.Random) 
 
 
 def write_shards(rows: list[str], directory: str, shard_size: int) -> int:
-    """Write `rows` as `%010d-%010d.parquet` shards, plus a staging copy for the 3D generator.
+    """Write range-named Parquet shards and stage copies for the 3D generator.
 
-    Stems are the key space, so a partial trailing shard is dropped rather than written short.
+    The final range can be shorter than `shard_size`. Return the number of shards written.
     """
 
-    parquet_dir = os.path.join(directory, "parquet")
-    base_dir = os.path.join(directory, "base")
-    os.makedirs(parquet_dir, exist_ok=True)
-    os.makedirs(base_dir, exist_ok=True)
+    parquet_dir = Path(directory) / "parquet"
+    base_dir = Path(directory) / "base"
+    parquet_dir.mkdir(parents=True, exist_ok=True)
+    base_dir.mkdir(parents=True, exist_ok=True)
 
+    schema = pa.schema([pa.field("smiles", pa.string(), nullable=False)])
     written = 0
-    for start in range(0, len(rows) - shard_size + 1, shard_size):
-        chunk = rows[start : start + shard_size]
-        path = shard_name(directory, start, start + shard_size, "parquet")
-        schema = pa.schema([pa.field("smiles", pa.string(), nullable=False)])
-        write_table(pa.table({"smiles": pa.array(chunk, type=pa.string())}, schema=schema), path)
-        shutil.copyfile(path, os.path.join(base_dir, os.path.basename(path)))
+    for start in range(0, len(rows), shard_size):
+        end = min(start + shard_size, len(rows))
+        path = Path(shard_name(directory, start, end, "parquet"))
+        with (
+            atomic_output(path) as temporary,
+            pq.ParquetWriter(temporary, schema, write_statistics=False, use_dictionary=False) as writer,
+        ):
+            for offset in range(start, end, BATCH_SIZE):
+                values = pa.array(rows[offset : min(offset + BATCH_SIZE, end)], type=pa.string())
+                writer.write_batch(pa.record_batch([values], schema=schema))
+        with atomic_output(base_dir / path.name) as temporary:
+            shutil.copyfile(path, temporary)
         written += 1
-        logger.info(f"wrote {os.path.basename(path)}")
+        logger.info("Wrote %s", path.name)
     return written
 
 
@@ -342,7 +409,7 @@ Examples:
 """
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> int:
     """Main entry point with CLI argument parsing."""
     parser = argparse.ArgumentParser(
         description="Build the example corpus by drawing from the published subsets",
@@ -359,31 +426,52 @@ def main():
     )
     parser.add_argument("--count", type=int, default=10 * SHARD_SIZE, help="Total molecules to draw")
     parser.add_argument("--pool-factor", type=int, default=3, help="Candidates pooled per molecule drawn")
-    parser.add_argument("--overdraw", type=float, default=1.02,
-                        help="Draw this multiple of the target, so cross-source duplicates cannot leave\n"
-                             "the corpus a few molecules short of a whole trailing shard")
+    parser.add_argument(
+        "--overdraw",
+        type=float,
+        default=1.02,
+        help="Draw this multiple of the target, so cross-source duplicates cannot leave\n"
+        "the corpus a few molecules short of a whole trailing shard",
+    )
     parser.add_argument("--row-group-stride", type=int, default=4, help="Take every Nth row group of a shard")
-    parser.add_argument("--components", type=int, default=8,
-                        help="Most principal components the shape grid may span; it uses fewer if the grid\n"
-                             "would hold more cells than molecules worth spreading across them")
+    parser.add_argument(
+        "--components",
+        type=int,
+        default=8,
+        help="Most principal components the shape grid may span; it uses fewer if the grid\n"
+        "would hold more cells than molecules worth spreading across them",
+    )
     parser.add_argument("--divisions", type=int, default=10, help="Quantile divisions per component")
     parser.add_argument("--provenance", help="Write a build-time map of molecule to source shard and row group")
-    parser.add_argument("--provenance-only", action="store_true",
-                        help="Write only the provenance map, leaving existing shards untouched")
+    parser.add_argument(
+        "--provenance-only",
+        action="store_true",
+        help="Write only the provenance map, leaving existing shards untouched",
+    )
     parser.add_argument("--seed", type=int, default=SEED, help="Selection seed")
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
+    for name in ("count", "pool_factor", "row_group_stride", "components", "divisions"):
+        if getattr(arguments, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if not np.isfinite(arguments.overdraw) or arguments.overdraw < 1:
+        parser.error("--overdraw must be finite and at least one")
+    if arguments.provenance_only and not arguments.provenance:
+        parser.error("--provenance-only requires --provenance")
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
 
     rng = random.Random(arguments.seed)
     directory = os.path.join("data", arguments.dataset)
-    per_source = int(arguments.count * arguments.overdraw) // len(arguments.sources)
+    per_source, remainder = divmod(int(arguments.count * arguments.overdraw), len(arguments.sources))
 
-    logger.info(f"Drawing {arguments.count:,} molecules into {directory}")
-    logger.info(f"Sources: {', '.join(arguments.sources)} at {per_source:,} each")
+    logger.info("Drawing %s molecules into %s from %s", f"{arguments.count:,}", directory, ", ".join(arguments.sources))
 
     rows: list[tuple[str, str, int]] = []
     seen: set[str] = set()
-    for source in arguments.sources:
-        for entry in select_from_source(source, per_source, arguments, rng):
+    for index, source in enumerate(arguments.sources):
+        budget = per_source + (index < remainder)
+        if not budget:
+            continue
+        for entry in select_from_source(source, budget, arguments, rng):
             if entry[0] in seen:
                 continue
             seen.add(entry[0])
@@ -394,24 +482,23 @@ def main():
     rows = rows[: arguments.count]
 
     if arguments.provenance:
-        # Where every selected molecule's conformers already live. Build-time only: the published
-        # shards carry no such column, and this file is scratch the conformer copy reads once.
-        table = pa.table({
-            "smiles": pa.array([row[0] for row in rows], type=pa.string()),
-            "source_shard": pa.array([row[1] for row in rows], type=pa.string()),
-            "source_row_group": pa.array([row[2] for row in rows], type=pa.int32()),
-        })
-        os.makedirs(os.path.dirname(os.path.abspath(arguments.provenance)), exist_ok=True)
-        pq.write_table(table, arguments.provenance)
-        logger.info(f"Wrote provenance for {table.num_rows:,} molecules to {arguments.provenance}")
+        provenance = Path(arguments.provenance)
+        provenance.parent.mkdir(parents=True, exist_ok=True)
+        schema = pa.schema([("smiles", pa.string()), ("source_shard", pa.string()), ("source_row_group", pa.int32())])
+        with atomic_output(provenance) as temporary, pq.ParquetWriter(temporary, schema) as writer:
+            for block in batched(rows, BATCH_SIZE):
+                fields = zip(zip(*block, strict=True), schema, strict=True)
+                columns = [pa.array(values, type=field.type) for values, field in fields]
+                writer.write_batch(pa.record_batch(columns, schema=schema))
+        logger.info("Wrote provenance for %s molecules to %s", len(rows), provenance)
         if arguments.provenance_only:
-            return
+            return 0
 
     written = write_shards([row[0] for row in rows], directory, SHARD_SIZE)
-    logger.info(f"Wrote {written} shards of {SHARD_SIZE:,} rows to {directory}")
-    if written * SHARD_SIZE < len(rows):
-        logger.info(f"Dropped {len(rows) - written * SHARD_SIZE:,} rows that would have left a short trailing shard")
+    logger.info("Wrote %s molecules across %s shards to %s", f"{len(rows):,}", written, directory)
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
