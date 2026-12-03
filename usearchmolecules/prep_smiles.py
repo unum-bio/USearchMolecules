@@ -26,7 +26,7 @@ import argparse
 import logging
 import os
 
-from stringzilla import File, Str
+from stringzilla import File, String
 from tqdm import tqdm
 
 from usearchmolecules.dataset import FingerprintedDataset
@@ -49,7 +49,7 @@ def export_smiles(data):
             for line in table["smiles"]:
                 f.write(str(line) + "\n")
 
-        reconstructed = Str(File(smiles_path)).splitlines()
+        reconstructed = String(File(smiles_path)).splitlines()
         for row, line in enumerate(table["smiles"]):
             assert str(reconstructed[row]) == str(line)
         shard.table_cached = None

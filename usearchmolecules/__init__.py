@@ -3,6 +3,11 @@
 This package reads and builds the atlas: small molecules with their fingerprints and
 3D conformers, AlphaFold proteins with their Cα traces, and OAS antibodies with their
 germline calls, each keyed permanently and searched through USearch graphs.
+
+Project: USearchMolecules
+File: usearchmolecules/__init__.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
 from importlib.metadata import PackageNotFoundError, version
@@ -13,6 +18,8 @@ from usearchmolecules.dataset import (
     FingerprintedDataset,
     FingerprintedEntry,
     FingerprintedShard,
+    GraphResidency,
+    SearchMatch,
     SequenceDataset,
     inchikey_of,
     pair_key,
@@ -20,6 +27,7 @@ from usearchmolecules.dataset import (
 )
 from usearchmolecules.to_fingerprint import (
     FingerprintShape,
+    packed_ecfp4,
     shape_maccs,
     shape_mixed,
     smiles_to_maccs_ecfp4_fcfp4,
@@ -37,8 +45,11 @@ __all__ = [
     "FingerprintedDataset",
     "FingerprintedEntry",
     "FingerprintedShard",
+    "GraphResidency",
+    "SearchMatch",
     "SequenceDataset",
     "inchikey_of",
+    "packed_ecfp4",
     "pair_key",
     "sequence_key",
     "shape_maccs",

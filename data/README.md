@@ -44,21 +44,13 @@ configs:
 
 # USearch Molecules
 
-An open, searchable atlas of chemical and biological entities, from small molecules to the proteins they target and the antibodies that bind them.
-Every entity is one row under a permanent key derived from the entity itself, with its representations and search graphs added beside the same rows over time.
+This Hugging Face snapshot contains selected small-molecule fingerprint and conformer shards.
+The current atlas, including proteins, antibodies and search graphs, is distributed through [AWS Open Data](https://registry.opendata.aws/usearch-molecules/).
 
-Start with `example`: 2 million molecules drawn from all three sources, 4 GB, carrying everything the larger subsets do.
-
-| Config    |     Molecules | Source                                   |
-| :-------- | ------------: | :--------------------------------------- |
-| `example` |     2'000'000 | drawn from the three below, not additive |
-| `pubchem` |   115'627'256 | NCBI PubChem                             |
-| `gdb13`   |   977'468'267 | University of Bern GDB13                 |
-| `real`    | 6'039'411'650 | Enamine REAL                             |
-
-Each subset has a `-3d` companion config holding up to three conformers per molecule, row for row with its fingerprints.
-
-Enamine REAL is the exception on this mirror: its conformers are here and still growing, while its fingerprint shards live on the S3 mirrors rather than the Hub.
+Start with `example`, a sample of 2 million molecules drawn from PubChem, GDB-13 and Enamine REAL.
+The `example`, `pubchem` and `gdb13` fingerprint configs each have a `-3d` companion with conformers.
+The `real-3d` config contains Enamine REAL conformer shards.
+Download the Enamine REAL fingerprints from AWS Open Data.
 
 ## Loading
 
@@ -79,7 +71,9 @@ from datasets import load_dataset
 geometry = load_dataset("unum-cloud/USearchMolecules", "example-3d", split="train")
 ```
 
-Searching the fingerprints is what [USearch](https://github.com/unum-cloud/USearch) is for, rebuilding chemistry from a SMILES string is [RDKit](https://www.rdkit.org), and the Kabsch and Umeyama kernels for comparing conformers come from [NumKong](https://github.com/ashvardanian/NumKong).
+[USearch](https://github.com/unum-cloud/USearch) searches ECFP4 fingerprints by Hamming distance.
+[RDKit](https://www.rdkit.org) reconstructs a molecule from its SMILES string.
+[NumKong](https://github.com/ashvardanian/NumKong) compares clouds with packed Chamfer distance and computes superposed RMSD when point correspondences are known.
 
 ## Columns
 
@@ -122,7 +116,7 @@ Eleven PubChem rows that standard InChI cannot name, `*` dummy atoms and one pol
 
 ## More
 
-Pre-built USearch indexes, mirror choices, the SMARTS catalogs and the full methodology live in the [GitHub repository](https://github.com/unum-science/USearchMolecules).
+Download instructions for the USearch indexes, the SMARTS catalogs and the full methodology live in the [GitHub repository](https://github.com/unum-science/USearchMolecules).
 
 ## Citation
 

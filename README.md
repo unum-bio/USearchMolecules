@@ -16,7 +16,8 @@ It lets a chemist, a biologist, an automated pipeline or an agent ask, in millis
 - _"Which human proteins align closest to this sequence, and which of them carry a kinase domain?"_
 - _"Which observed antibodies sit nearest to this candidate, and how far has each matured from its germline?"_
 
-The atlas includes three small-molecule collections, the predicted structures of UniProt, and the observed antibody repertoires:
+The atlas includes three small-molecule collections, AlphaFold DB structures, and observed antibody repertoires.
+The counts below describe rows in this snapshot.
 
 - __Example__, `example`: 2'000'000 compounds drawn from the three below, the one to start with.
 - __PubChem__, `pubchem`: 115'627'256 compounds deposited in NCBI PubChem.
@@ -32,17 +33,18 @@ Every entity carries what its kind is searched and filtered by:
 - __Proteins__: the amino-acid sequence; the Cα trace with AlphaFold's per-residue confidence; organism and domain names; UniProt curation, gene names, enzyme classes, Gene Ontology terms and Pfam domains.
 - __Antibodies__: the variable-domain sequence and its CDR3; framework and CDR lengths; V, D and J germline calls with V and J identity; the study, donor and run each chain was observed in.
 
-[Unum's USearch](https://github.com/unum-cloud/USearch) graphs link every entity to its nearest neighbors under the same keys as the rows: compounds by ECFP4 fingerprints, PubChem compounds also by the Chamfer distance between their conformers, and proteins and antibodies by Needleman-Wunsch alignment.
-USearch takes a user-defined metric, and [NumKong](https://github.com/ashvardanian/NumKong) supplies the geometric kernels one can call — Kabsch and Umeyama alignment over the conformer coordinates themselves.
+[USearch](https://github.com/unum-cloud/USearch) graphs link compounds by ECFP4 fingerprint, PubChem conformers by Chamfer distance, and protein sequences by global alignment.
+[NumKong](https://github.com/ashvardanian/NumKong) supplies the Chamfer distance kernels used by USearch and by the viewer’s shape reranking.
 The conformers come from [SmallField](https://github.com/unum-science/SmallField), which runs ETKDG embedding and MMFF94 relaxation entirely on the GPU.
 It is published on [AWS Open Data](https://registry.opendata.aws/usearch-molecules/), downloadable without an AWS account, as covered under [Usage](#usage).
 
 ## Dataset Structure
 
-Each collection holds `parquet/` with one row per entity, cut into 1M-row stems named by their first and end rows, and its graphs beside it as `index-<column>.safegraphs`.
-A `<stem>.3D.parquet` file is row-aligned with the `<stem>.parquet` of the same stem, so row `i` of both describes one entity and the two need no join; across stems and collections, rows meet on `key`.
-A graph split into parts keeps a JSON manifest under the bare name, beside its `-0000k-of-0000n` parts.
-S3 verifies content on transfer, so a completed download needs no separate manifest.
+Each collection has one Parquet row per entity and graph checkpoints beside the `parquet/` directory.
+The stem records the starting row address, and the Parquet footer records the actual row count.
+A conformer or structure shard holds the same entities in the same order as its 2D companion.
+Across collections, join rows on `key`.
+Current multipart graphs use a JSON manifest beside their binary parts.
 
 ```sh
 .
@@ -50,7 +52,7 @@ S3 verifies content on transfer, so a completed download needs no separate manif
     ├── example                                  # 3.5 GB, the same shape as pubchem without the Chamfer graph
     ├── pubchem
     │   ├── index-ecfp4.safegraphs               # 62.0 GB
-    │   ├── index-chamfer.safegraphs             # ~52 GB, over the lowest-energy conformers
+    │   ├── index-chamfer.safegraphs             # 48.7 GB, over the lowest-energy conformers
     │   └── parquet                              # 22.5 GB 2D + 129.8 GB 3D
     │       ├── 0000000000-0001000000.parquet    # 195 MB, SMILES and fingerprints
     │       ├── 0000000000-0001000000.3D.parquet # ~1.1 GB, conformers and shape vectors
@@ -63,15 +65,19 @@ S3 verifies content on transfer, so a completed download needs no separate manif
     │   ├── ...
     │   └── parquet                              # 1.1 TB 2D + 7.1 TB 3D
     ├── alphafold
-    │   ├── index-nw.safegraphs                  # manifest of its index-nw-0000k-of-0000n parts
+    │   ├── index-protein-alignment.safegraphs   # manifest of the six parts below, over 220'322'986 distinct sequences
+    │   ├── index-protein-alignment-00000-of-00006.safegraphs # ~29 GB, 38'729'813 sequences
+    │   ├── ...
     │   └── parquet                              # 242 stems
     │       ├── 0000000000-0001000000.parquet    # ~225 MB, sequences and annotations
     │       ├── 0000000000-0001000000.3D.parquet # ~2.1 GB, Cα traces and pLDDT
     │       ├── ...
     │       └── 0241000000-0241070489.3D.parquet
-    ├── oas-unpaired                             # 163.2 GB in 2'428 stems, the same shape as oas-paired, graph in parts
+    ├── oas-unpaired
+    │   ├── index-nw-00001-of-00021.safegraphs    # legacy parts, no bare manifest
+    │   └── parquet                              # 163.2 GB in 2'428 stems, the same shape as oas-paired
     └── oas-paired
-        ├── index-nw.safegraphs                  # over heavy and light chains
+        ├── index-nw.safegraphs                  # legacy checkpoint over heavy and light chains
         └── parquet                              # 374 MB, no 3D family
             ├── 0000000000-0001000000.parquet    # 121 MB, cells with both chains
             ├── ...
@@ -100,59 +106,48 @@ One small-molecule row looks like:
 
 ## Installation
 
-Install straight from GitHub with [uv](https://github.com/astral-sh/uv), no clone required.
+The lockfiles pin public Git revisions of USearch 3, NumKong 8, and StringZilla 6 while the prereleases are pending on PyPI.
 
 ```sh
-uv pip install "git+https://github.com/unum-science/USearchMolecules.git"                          # read and search the dataset
-uv pip install "usearchmolecules[dev] @ git+https://github.com/unum-science/USearchMolecules.git"  # build fingerprints and indexes
-uv pip install "usearchmolecules[viz] @ git+https://github.com/unum-science/USearchMolecules.git"  # StreamLit visualizer
-uv pip install "usearchmolecules[all] @ git+https://github.com/unum-science/USearchMolecules.git"  # everything
+uv sync --locked --python 3.12
 ```
 
-To hack on the code, clone it and install editable instead.
+### GPU Conformers
+
+Use [Pixi](https://pixi.sh) on Linux for nvMolKit and its CUDA dependencies.
 
 ```sh
-git clone https://github.com/unum-science/USearchMolecules.git
-cd USearchMolecules
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -e ".[all]"
-```
-
-The pip extras are CPU-only; for GPU-accelerated conformer generation, set up the environment via pixi as shown below.
-
-### Via Pixi for GPU Acceleration
-
-For GPU acceleration with nvMolKit, we recommend using [pixi](https://pixi.sh) which handles conda dependencies such as RDKit and nvMolKit seamlessly:
-
-```sh
-pixi install
-pixi run python -m usearchmolecules.prep_conformers --datasets example --use-gpu --conformers 20 --batch-size 20
+pixi run conformers --datasets example --use-gpu --conformers 20 --batch-size 20
 ```
 
 ## Usage
 
-### Downloading
+### Download Samples
 
 Every collection sits under `s3://usearch-molecules/data/` on AWS Open Data and downloads without an account.
-Start with `example`, then fetch whichever collections you need:
+Start with one fingerprint shard and inspect it before fetching its graph or geometry.
 
 ```sh
-for collection in example pubchem gdb13 real alphafold oas-unpaired oas-paired; do
-    aws s3 sync --no-sign-request s3://usearch-molecules/data/$collection/ data/$collection/
-done
+sample=data/example-sample
+mkdir -p "$sample/parquet"
+aws s3 cp --no-sign-request \
+    s3://usearch-molecules/data/example/parquet/0000000000-0001000000.parquet "$sample/parquet/"
+aws s3 ls --no-sign-request s3://usearch-molecules/data/example/
 ```
 
-Add `--exclude "index-*"` to fetch only the shards and leave the graphs behind, or drop the path to browse: `aws s3 ls --no-sign-request s3://usearch-molecules/data/`.
+For the fingerprint search below, also fetch `data/example/index-ecfp4.safegraphs` from the bucket into `$sample/`.
+That complete index is about 1.07 GB.
+It covers the whole Example collection, so only hits present in downloaded Parquet shards can be resolved to rows.
+Copy the matching `.3D.parquet` object into `$sample/parquet/` if you need stored conformers.
 
-### Searching from Python
+### Python Search
 
-Small molecules are searched by their ECFP4 fingerprint, and every hit comes back as a key with its Hamming distance:
+Molecule search returns compound keys and ECFP4 Hamming distances in bits.
 
 ```py
-from usearchmolecules.dataset import FingerprintedDataset, inchikey_of
+from usearchmolecules import FingerprintedDataset, inchikey_of
 
-data = FingerprintedDataset.open("data/example")
+data = FingerprintedDataset.open("data/example-sample")
 
 # No inspiration? Pick a random molecule with `data.random_smiles()`
 for key, distance in data.search("CC(O)C(CN)=NNCC(C)(C)C", 100):
@@ -161,58 +156,112 @@ for key, distance in data.search("CC(O)C(CN)=NNCC(C)(C)C", 100):
 
 The key decodes back to a standard InChIKey, so a hit joins any other InChIKey source, and the same key finds the compound in every collection that holds it.
 
-PubChem compounds can also be searched by shape, with any conformer as the query, such as a row of the shards themselves:
+With the PubChem Chamfer checkpoint and a 3D shard, use a stored conformer as the query.
 
 ```py
-import numpy as np
-import pyarrow.parquet as pq
-
-row = pq.read_table("data/pubchem/parquet/0000000000-0001000000.3D.parquet").slice(0, 1).to_pylist()[0]
-cloud = np.asarray(row["points"][: row["n_atoms"]], dtype=np.float16)   # the lowest-energy conformer
-
 pubchem = FingerprintedDataset.open("data/pubchem")
-shaped_alike = pubchem.search_shapes(cloud, 10)                         # keys and Chamfer distances
+if conformer := pubchem.conformer(0):
+    cloud, energy = conformer
+    shaped_alike = pubchem.search_shapes(cloud, 10)
 ```
 
-Proteins and antibodies open with one reader for all three collections, and search by global alignment:
+The sequence reader opens all three protein and antibody collections.
+Search takes individual amino-acid chains and returns sequence keys ordered by global-alignment distance.
 
 ```py
-from usearchmolecules.dataset import SequenceDataset, sequence_key
+from usearchmolecules import SequenceDataset, sequence_key
 
 proteins = SequenceDataset.open("data/alphafold")
-entry = proteins.row(0)                   # sequence, accession, organism, gene, GO terms, Pfam domains
-trace, plddt = proteins.structure(0)      # (n_residues, 3) float16 Cα coordinates, uint8 confidence
-aligned = proteins.search([entry["sequence"]], 10)[0]
+entry = proteins.row(0)
+chain = entry["sequence"]
+assert isinstance(chain, str)
+trace, plddt = proteins.structure(0)
+aligned = proteins.search([chain], 10)[0]
 
 antibodies = SequenceDataset.open("data/oas-paired")
-cell = antibodies.row(0)                  # both chains, their CDR3 loops, germline calls and identities
-assert cell["key_heavy"] == sequence_key(cell["sequence_heavy"])
+cell = antibodies.row(0)
+heavy = cell["sequence_heavy"]
+assert isinstance(heavy, str)
+assert cell["key_heavy"] == sequence_key(heavy)
 ```
 
-Every search takes `residency="nvme"` to read a graph in place from the drive rather than load it, so a multi-terabyte graph answers queries on a machine with a fraction of that memory.
-A manifest such as `data/real/index-ecfp4.safegraphs` is searched like a single graph, its parts in turn.
+The two OAS collections publish legacy `index-nw` checkpoints with an older packed sequence representation.
+Read their Parquet directly and build a current checkpoint from the chains you need.
+Then pass the checkpoint to `SequenceDataset.open(directory, checkpoint=path)`.
 
-### Searching from the Command Line
+```py
+from pathlib import Path
+from uuid import UUID
 
-The same graphs are served by the `usearch` command line, which takes one sequence per line or one point cloud per query:
+from usearch import SequenceIndex, SequenceMetric
+
+checkpoint = Path("paired-sample.safegraphs")
+index = SequenceIndex.init_ram(SequenceMetric.PROTEIN_ALIGNMENT)
+index.reserve(1, payload_bytes=len(heavy))
+index.insert([UUID(bytes=sequence_key(heavy))], [heavy])
+index.save(checkpoint)
+
+paired = SequenceDataset.open("data/oas-paired", checkpoint=checkpoint)
+heavy_hits = paired.search([heavy], count=1)
+```
+
+Use `search_batch` for multiple SMILES or `search_shapes_batch` for multiple point clouds.
+Each call returns one list of matches per query.
+Pass a contiguous `(queries, 256)` matrix of packed ECFP4 bytes to `search_fingerprints` when the queries are already encoded.
+Use `residency="nvme"` to serve a graph from disk or `residency="vram"` to load it onto Apple Metal.
+A multipart graph opens through its manifest with its binary parts available locally.
+
+Each reader caches its graph handles and a default native executor per residency.
+The convenience methods return ordinary Python keys and distances you can keep across calls.
+Pass an executor and arena to `search_fingerprints` to reuse their storage across calls.
+For concurrent calls, open the graph first and give each caller its own executor and arena.
+Use `graph()` to call any index directly and consume the underlying result buffers.
+
+### Command Line
+
+The native `usearch` binary is a separate CMake target.
+Set `USEARCH_SOURCE` to a checkout of the [USearch revision used here](https://github.com/unum-cloud/USearch/tree/8122c932bb012caff9fdbad0c2d289ddeffc8f12).
 
 ```sh
-usearch sequence search data/alphafold/index-nw.safegraphs --query-texts my-proteins.txt --top-k 10
-usearch sequence search data/oas-unpaired/index-nw.safegraphs --query-texts my-chains.txt --residency nvme
-usearch shapes search data/pubchem/index-chamfer.safegraphs --query-points clouds.f16bin --query-counts clouds.ibin
+cmake -S "$USEARCH_SOURCE" -B build/usearch -D USEARCH_BUILD_TOOLS=ON \
+    -D USEARCH_DENSE_DTYPES=u1x8 -D USEARCH_SHAPES_DTYPES=f16 \
+    -D USEARCH_SHAPES_METRICS=chamfer -D USEARCH_SEQUENCE_METRICS=protein-alignment
+cmake --build build/usearch --target usearch_tools --parallel
+export PATH="$PWD/build/usearch:$PATH"
 ```
 
-Every match prints its `key`, so it joins straight back to the Parquet rows and, across collections, to every other row with the same compound or sequence.
-
-## Exploring Dataset via Graphical Interface
-
-The dataset also comes with a graphical sandbox for small molecules, implemented with StreamLit and 3DMol.js to help visualize similarities between them.
+Dense queries use packed bits, shape queries use concatenated points and a one-column count matrix, and sequence queries use one chain per line.
+Use `usearch.io.save_matrix` to write the binary query matrices.
 
 ```sh
-streamlit run streamlit_app.py
+usearch dense search data/example-sample/index-ecfp4.safegraphs \
+    --query-vectors queries.u1x8bin --wanted 10 --residency ram
+usearch shapes search data/pubchem/index-chamfer.safegraphs \
+    --query-points clouds.f16bin --query-counts clouds.ibin --wanted 10 --residency ram
+usearch sequence search data/alphafold/index-protein-alignment.safegraphs \
+    --query-texts queries.txt --wanted 10 --residency ram
 ```
 
-![USearchMolecules StreamLit demo preview](/assets/USearchMoleculesStreamLitPreview.gif)
+Returned keys can be joined to Parquet rows.
+For paired antibodies, sequence hits join to `key_heavy` or `key_light`.
+
+## Interactive Viewer
+
+The Streamlit viewer searches fingerprints and can rerank a bounded candidate window by heavy-atom Chamfer distance.
+```sh
+USEARCHMOLECULES_DATA_DIR=data/example-sample uv run --locked --extra viz streamlit run streamlit_app.py
+```
+
+### Apple Metal
+
+With Xcode and its Metal toolchain installed, launch the viewer with Metal support and select Apple Metal in the search form.
+
+```sh
+USEARCHMOLECULES_DATA_DIR=data/example-sample uv run --locked --extra viz \
+    --config-settings-package usearch:cmake.define.USEARCH_METAL_ARCH=all \
+    --config-settings-package numkong:cmake.define.NUMKONG_METAL_ARCH=all \
+    streamlit run streamlit_app.py
+```
 
 ## Methodology
 
@@ -237,11 +286,14 @@ The small-molecule shards come from the package's scripts and SmallField:
 - [SmallField](https://github.com/unum-science/SmallField) embeds and relaxes the conformers and computes their USRCAT vectors into the `.3D.parquet` shards.
 - `prep_sample.py` draws the `example` collection from the three sources.
 
-Every script works with bigger-than-memory data in a "gliding-window" fashion, splitting the heavy parts between processes and threads, so processing 1 TB of molecules doesn't require 1 TB of RAM.
+Raw preparation materializes a shuffled StringZilla tape, so budget for the input text and shuffle.
+
+PubChem fingerprint generation requires a JVM.
 
 ```sh
-uv run python -m usearchmolecules.prep_parquet --datasets example
-uv run python -m usearchmolecules.prep_encode --datasets example
+git lfs pull --include=usearchmolecules/cdk-2.2.jar
+uv run --locked --extra dev python -m usearchmolecules.prep_parquet --datasets pubchem
+uv run --locked --extra dev python -m usearchmolecules.prep_encode --datasets pubchem
 ```
 
 Multiple passes over the finished shards then key every row and regroup the conformers:
@@ -258,11 +310,12 @@ The protein and antibody collections are converted from their archives in one pa
 - OAS run metadata is inlined into every row as dictionary columns rather than kept in a side table.
 - UniProt and InterPro annotations join AlphaFold rows by accession, and only where the UniProt entry holds the same sequence.
 
-The graphs are built with the `usearch` command line over the finished shards, inserting every row and then refining the whole graph until 99 % of queries find their exact nearest neighbor at a search expansion that keeps queries cheaper than inserts:
+The graphs are built with the `usearch` command line over the finished shards, inserting every row and then refining the whole graph until 99 % of queries find their exact nearest neighbor at a moderate search expansion:
 
 - ECFP4 graphs use connectivity 64 and Hamming distance over the 2048-bit fingerprint.
-- The PubChem Chamfer graph is built in parts over each molecule's lowest-energy conformer with hydrogens, then absorbed into one graph and refined.
-- Needleman-Wunsch graphs index each distinct sequence once, scoring global alignments under BLOSUM62 with linear gaps, and are built in parts across machines.
+- The PubChem Chamfer graph is built in parts over each molecule's lowest-energy conformer with hydrogens, then absorbed into one graph, widened to connectivity 64 and refined, reaching 99.6 % at search expansion 4096.
+- Current protein-alignment graphs index each distinct sequence once, scoring global alignments under BLOSUM62 with linear gaps.
+  The AlphaFold checkpoint stores residue-spectrum sketches that seed the alignment walk.
 
 Once completed, every collection is uploaded to S3 with `cp` rather than `sync`, so a shard of the same size as its predecessor is never skipped:
 
@@ -434,7 +487,7 @@ Each of the eleven shards that held them lost that one row.
 __A sequence key names a sequence, not an entry, and the graphs index each key once.__
 AlphaFold DB models 241'070'489 entries but only 220'322'986 distinct sequences, and the largest group of identical sequences spans 11'140 entries across strains and species.
 OAS lists the same chain in many runs, donors and studies, and every listing stays a row.
-A Needleman-Wunsch match is therefore a sequence, and joining its key back to the shards returns every entry, run or cell that holds it.
+A protein-alignment match is therefore a sequence, and joining its key back to the shards returns every entry, run or cell that holds it.
 
 __UniProt annotations are present only where they still describe the modeled sequence.__
 AlphaFold DB follows UniProt 2025_03, and an annotation is attached only when that release holds the accession with an identical sequence.
@@ -450,6 +503,8 @@ Neither collection carries antigen labels, so what an antibody binds is not part
 
 ## Related Work
 
+The [2023 USearchMolecules write-up](https://ashvardanian.com/posts/usearch-molecules/) covers the original fingerprint corpus, the Jaccard baseline, and the first index benchmarks.
+
 PubChem3D is the closest analogue, offering public 3D shape similarity as a standing service rather than a download.
 It covers about 85 million molecules, and being a service it answers only the question it was built to answer — you cannot point it at your own corpus, cluster a set you bring, or join shape to anything else.
 
@@ -460,7 +515,7 @@ Both are distribution rather than retrieval.
 OpenEye's ROCS and FastROCS score Gaussian volume overlap over the whole geometry rather than a descriptor of it, but the work scales with the corpus on every query, the scoring is closed, and the alignment is a local optimum over whatever conformers were generated.
 BioSolveIT's SpaceGrow never enumerates, searching billions on one CPU core by growing molecules from synthons, but works only inside a reaction space and cannot cluster an arbitrary set.
 
-For proteins and antibodies, Foldseek and MMseqs2 search AlphaFold DB by structure and sequence through their own prefilters, and the OAS web interface searches its chains by sequence identity.
+For proteins and antibodies, [Foldseek](https://github.com/steineggerlab/foldseek) and [MMseqs2](https://github.com/soedinglab/MMseqs2) search AlphaFold DB by structure and sequence through their own prefilters, and the OAS web interface searches its chains by sequence identity.
 Neither ships the shards and the graph together, so a result cannot be joined to annotations, conformers or another corpus without re-indexing it.
 
 USearchMolecules keeps the corpus indexed across modalities, so a substructure screen, a similarity sweep and a shape query all run against the same shards.

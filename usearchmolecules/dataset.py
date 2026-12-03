@@ -1,11 +1,19 @@
 """Readers for the sharded Parquet collections and the USearch graphs published beside them.
 
 Small molecules are keyed by an InChIKey UUIDv8 and searched through the ECFP4 and Chamfer graphs,
-proteins and antibodies by the MD5 of their sequence and searched through the Needleman-Wunsch graph.
+proteins and antibodies by sequence-derived keys and searched through the protein-alignment graph.
 
 Example usage:
     dataset = FingerprintedDataset.open("data/pubchem")
     results = dataset.search("CC(=O)OC1=CC=CC=C1C(=O)O", count=10)  # Aspirin
+
+Billion-Scale Molecule Search Without Fingerprints or Embeddings
+https://www.unum.cloud/blog/search-billion-molecules-without-embeddings
+
+Project: USearchMolecules
+File: usearchmolecules/dataset.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
 from __future__ import annotations
@@ -14,78 +22,65 @@ import bisect
 import hashlib
 import os
 import random
+from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
-from itertools import islice
+from functools import cached_property
+from itertools import accumulate, pairwise
+from pathlib import Path
+from typing import Literal, Self, cast, overload
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+import numpy.typing as npt
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import stringzilla as sz
-from tqdm import tqdm
+from rdkit import Chem
+from usearch import Arena, DenseIndex, Executor, HostAccess, Matches, Scalar, SequenceIndex, ShapesIndex
 
-from usearchmolecules.to_fingerprint import (
-    FingerprintShape,
-    shape_mixed,
-    smiles_to_maccs_ecfp4_fcfp4,
-)
+from usearchmolecules.to_fingerprint import MORGAN_BYTES, FingerprintShape, packed_ecfp4
 
 SEED = 42  # For reproducibility
 SHARD_SIZE = 1_000_000  # This would result in files between 150 and 300 MB
-BATCH_SIZE = 100_000  # A good threshold to split insertions
+BATCH_SIZE = 100_000
+
+type GraphPath = str | os.PathLike[str]
+type GraphResidency = Literal["ram", "vram", "nvme"]
+type SearchMatch = tuple[bytes, float]
+type Conformer = tuple[npt.NDArray[np.float16], float]
+type _Index = DenseIndex | ShapesIndex | SequenceIndex
 
 
 @dataclass
 class FingerprintedEntry:
     """SMILES string augmented with a potentially hybrid fingerprint of known `FingerprintShape` shape."""
 
-    smiles: str
-    fingerprint: np.ndarray
+    smiles: str | None
+    fingerprint: npt.NDArray[np.uint8]
     key: int | None = None
 
     @staticmethod
     def from_table_row(table: pa.Table, row: int, shape: FingerprintShape) -> FingerprintedEntry:
         fingerprint = np.zeros(shape.nbytes, dtype=np.uint8)
-        progress = 0
-        if shape.include_maccs:
-            fingerprint[progress : progress + 21] = table["maccs"][row].as_buffer()
-            progress += 21
-        if shape.nbytes_padding:
-            progress += shape.nbytes_padding
-        if shape.include_ecfp4:
-            fingerprint[progress : progress + 256] = table["ecfp4"][row].as_buffer()
-            progress += 256
-        if shape.include_fcfp4:
-            fingerprint[progress : progress + 256] = table["fcfp4"][row].as_buffer()
-            progress += 256
-        return FingerprintedEntry(smiles=table["smiles"][row], fingerprint=fingerprint)
+        for name, offset, width in shape.columns():
+            fingerprint[offset : offset + width] = table[name][row].as_buffer()
+        return FingerprintedEntry(smiles=table["smiles"][row].as_py(), fingerprint=fingerprint)
 
     @staticmethod
     def from_parts(
         smiles: str | None,
-        maccs: np.ndarray | None,
-        ecfp4: np.ndarray | None,
-        fcfp4: np.ndarray | None,
+        maccs: npt.NDArray[np.uint8] | None,
+        ecfp4: npt.NDArray[np.uint8] | None,
+        fcfp4: npt.NDArray[np.uint8] | None,
         shape: FingerprintShape,
     ) -> FingerprintedEntry:
-        # Each modality is read only when the shape includes it, so an omitted
-        # modality may be passed as None; likewise `smiles` is optional for index-only rows.
         fingerprint = np.zeros(shape.nbytes, dtype=np.uint8)
-        progress = 0
-        if shape.include_maccs:
-            assert maccs is not None
-            fingerprint[progress : progress + 21] = maccs
-            progress += 21
-        if shape.nbytes_padding:
-            progress += shape.nbytes_padding
-        if shape.include_ecfp4:
-            assert ecfp4 is not None
-            fingerprint[progress : progress + 256] = ecfp4
-            progress += 256
-        if shape.include_fcfp4:
-            assert fcfp4 is not None
-            fingerprint[progress : progress + 256] = fcfp4
-            progress += 256
+        parts = {"maccs": maccs, "ecfp4": ecfp4, "fcfp4": fcfp4}
+        for name, offset, width in shape.columns():
+            part = parts[name]
+            assert part is not None
+            fingerprint[offset : offset + width] = part
         return FingerprintedEntry(smiles=smiles, fingerprint=fingerprint)
 
 
@@ -111,15 +106,54 @@ def inchikey_of(key: bytes) -> tuple[str, int]:
     return f"{letters[:14]}-{letters[14:]}{'S' if standard else 'N'}{chr(65 + version)}-{chr(65 + protonation)}", flag
 
 
-def open_graph(kind, path: os.PathLike, residency: str) -> tuple:
-    """A `.safegraphs` graph of USearch class `kind` and its executor, loaded into RAM or served from NVMe in place."""
-    import usearch
+def open_graph[Index: _Index](
+    kind: type[Index], path: GraphPath, residency: GraphResidency, *, executor: Executor
+) -> Index:
+    """Open a SafeGraphs checkpoint with the appropriate native executor.
 
+    Load into host memory with `"ram"`, load onto the GPU with `"vram"`,
+    or serve the graph directly from disk with `"nvme"`.
+    """
     if residency == "ram":
-        executor = usearch.Executor.for_ram()
-        return kind.load_ram(path, executor=executor), executor
-    executor = usearch.Executor.for_nvme()
-    return kind.view_nvme(path, executor=executor), executor
+        index = kind.load_ram(path, executor=executor)
+    elif residency == "vram":
+        index = kind.load_vram(path, executor=executor)
+    elif residency == "nvme":
+        index = kind.view_nvme(path, executor=executor)
+    else:
+        raise ValueError(f"Unknown graph residency: {residency}")
+    return cast("Index", index)
+
+
+def _cached_executor(cache: dict[GraphResidency, Executor], residency: GraphResidency) -> Executor:
+    if (executor := cache.get(residency)) is not None:
+        return executor
+    match residency:
+        case "ram":
+            executor = Executor.for_ram()
+        case "vram":
+            executor = Executor.for_vram()
+        case "nvme":
+            executor = Executor.for_nvme()
+        case _:
+            raise ValueError(f"Unknown graph residency: {residency}")
+    return cache.setdefault(residency, executor)
+
+
+def _cached_graph[Index: _Index](
+    cache: dict[GraphResidency, Index],
+    kind: type[Index],
+    path: GraphPath,
+    residency: GraphResidency,
+    executor: Executor,
+) -> Index:
+    if (index := cache.get(residency)) is not None:
+        return index
+    return cache.setdefault(residency, open_graph(kind, path, residency, executor=executor))
+
+
+def _owned_matches(matches: Matches) -> list[list[SearchMatch]]:
+    return [[(key.bytes, distance) for key, distance in matches[row]] for row in range(len(matches))]
 
 
 def is_fingerprint_shard(filename: str) -> bool:
@@ -131,41 +165,20 @@ def is_fingerprint_shard(filename: str) -> bool:
     return filename.endswith(".parquet") and ".3D." not in filename
 
 
-def shard_name(directory: str, from_index: int, to_index: int, kind: str):
+def shard_name(directory: GraphPath, from_index: int, to_index: int, kind: str) -> str:
     """Generate standardized shard filename with zero-padded indices."""
     return os.path.join(directory, kind, f"{from_index:0>10}-{to_index:0>10}.{kind}")
 
 
-def write_table(table: pa.Table, path_out: os.PathLike):
+def write_table(table: pa.Table, path_out: GraphPath) -> None:
     """Write PyArrow table to Parquet file with optimized settings for molecular data."""
-    return pq.write_table(
+    pq.write_table(
         table,
         path_out,
-        # Without compression the file size may be too large.
-        # compression="NONE",
         write_statistics=False,
         store_schema=True,
         use_dictionary=False,
     )
-
-
-@dataclass
-class ShardConformers:
-    """Lowest-energy stored conformer of every molecule in one shard, in row order.
-
-    Row `i` occupies `coords[offsets[i] : offsets[i + 1]]` as tightly packed xyz triplets in the
-    centered frame. An empty slice means the pipeline produced no geometry for that molecule.
-    """
-
-    offsets: np.ndarray
-    coords: np.ndarray
-    energies: np.ndarray
-
-    def __getitem__(self, row: int) -> tuple[np.ndarray, float] | None:
-        start, end = int(self.offsets[row]), int(self.offsets[row + 1])
-        if start == end:
-            return None
-        return self.coords[start:end].reshape(-1, 3), float(self.energies[row])
 
 
 @dataclass
@@ -175,87 +188,66 @@ class FingerprintedShard:
     first_key: int
     name: str
 
-    table_path: os.PathLike
-    smiles_path: os.PathLike
-    conformers_path: os.PathLike
+    table_path: GraphPath
+    smiles_path: GraphPath
+    conformers_path: GraphPath
     table_cached: pa.Table | None = None
-    smiles_caches: sz.Strs | None = None
-    conformers_cached: ShardConformers | None = None
+    smiles_caches: sz.Strings | None = None
+
+    @cached_property
+    def num_rows(self) -> int:
+        """Number of rows stored, which can be smaller than the stem's range."""
+        return int(pq.read_metadata(self.table_path).num_rows)
 
     @property
     def is_complete(self) -> bool:
-        return os.path.exists(self.table_path) and os.path.exists(self.smiles_path)
+        """Whether the shard has its required Parquet table."""
+        return Path(self.table_path).is_file()
 
     @property
     def table(self) -> pa.Table:
         return self.load_table()
 
     @property
-    def smiles(self) -> sz.Strs:
+    def smiles(self) -> sz.Strings:
         return self.load_smiles()
 
-    def load_table(self, columns=None, view=False) -> pa.Table:
-        """Load Parquet table into memory with optional memory-mapping and column filtering."""
-        if not self.table_cached:
-            self.table_cached = pq.read_table(
-                self.table_path,
-                memory_map=view,
-                columns=columns,
-            )
+    def load_table(self, columns: list[str] | None = None, view: bool = False) -> pa.Table:
+        """Read the shard with optional column projection and memory mapping.
+
+        A full read with `view=False` caches the table for subsequent calls.
+        """
+        if columns is not None or view:
+            return pq.read_table(self.table_path, memory_map=view, columns=columns)
+        if self.table_cached is None:
+            self.table_cached = pq.read_table(self.table_path)
         return self.table_cached
 
-    def load_smiles(self) -> sz.Strs:
-        """Load SMILES strings using StringZilla for fast line-by-line access."""
-        if not self.smiles_caches:
-            self.smiles_caches = sz.Str(sz.File(self.smiles_path)).splitlines()
+    def load_smiles(self) -> sz.Strings:
+        """Read the optional SMILES sidecar into a StringZilla tape."""
+        if self.smiles_caches is None:
+            self.smiles_caches = sz.String(sz.File(os.fspath(self.smiles_path))).splitlines()
         return self.smiles_caches
-
-    def load_conformers(self) -> ShardConformers:
-        """Read the `*.3D.parquet` sibling, keeping each molecule's lowest-energy conformer.
-
-        Read whole rather than sought into: the shards carry no Parquet page index, so reaching one
-        molecule decodes every row before it anyway. Costs a few hundred megabytes per shard.
-        """
-        if self.conformers_cached is None:
-            chunks: list[np.ndarray] = []
-            lengths: list[np.ndarray] = []
-            energies: list[np.ndarray] = []
-            for batch in pq.ParquetFile(self.conformers_path).iter_batches(
-                batch_size=BATCH_SIZE,
-                columns=["conformer_index", "conformer_energy", "conformer_coords"],
-            ):
-                lowest = batch.filter(pc.equal(batch["conformer_index"], 0))
-                coords = lowest["conformer_coords"]
-                # `flatten` drops the null lists entirely, so lengths must be filled independently.
-                chunks.append(np.asarray(coords.flatten(), dtype=np.float16))
-                lengths.append(pc.fill_null(pc.list_value_length(coords), 0).to_numpy(zero_copy_only=False))
-                energies.append(pc.fill_null(lowest["conformer_energy"], np.nan).to_numpy(zero_copy_only=False))
-
-            offsets = np.zeros(sum(len(part) for part in lengths) + 1, dtype=np.int64)
-            np.cumsum(np.concatenate(lengths), dtype=np.int64, out=offsets[1:])
-            self.conformers_cached = ShardConformers(
-                offsets=offsets,
-                coords=np.concatenate(chunks),
-                energies=np.concatenate(energies).astype(np.float32),
-            )
-        return self.conformers_cached
 
 
 @dataclass
 class FingerprintedDataset:
     """Sharded small-molecule collection with its fingerprints, conformers and graphs."""
 
-    directory: os.PathLike
+    directory: GraphPath | None
     shards: list[FingerprintedShard]
     shape: FingerprintShape | None = None
-    graphs: dict[tuple[str, str], tuple] = field(default_factory=dict, repr=False)
+    _executors: dict[GraphResidency, Executor] = field(default_factory=dict, init=False, repr=False)
+    _dense: dict[GraphResidency, DenseIndex] = field(default_factory=dict, init=False, repr=False)
+    _shapes: dict[GraphResidency, ShapesIndex] = field(default_factory=dict, init=False, repr=False)
 
-    @staticmethod
+    @classmethod
     def open(
-        directory: os.PathLike,
+        cls,
+        directory: GraphPath | None,
         shape: FingerprintShape | None = None,
         max_shards: int | None = None,
-    ) -> FingerprintedDataset:
+    ) -> Self:
         """List the shards of a collection; graphs load on the first `graph` or `search` call.
 
         Args:
@@ -265,32 +257,34 @@ class FingerprintedDataset:
         """
 
         if directory is None:
-            return FingerprintedDataset(directory=None, shards=[], shape=shape)
+            return cls(directory=None, shards=[], shape=shape)
+        if max_shards is not None and max_shards < 0:
+            raise ValueError("max_shards must be nonnegative")
 
-        shards = []
-        filenames = sorted(f for f in os.listdir(os.path.join(directory, "parquet")) if is_fingerprint_shard(f))
-        if max_shards:
+        root = Path(directory)
+        filenames = sorted(
+            (path for path in (root / "parquet").iterdir() if is_fingerprint_shard(path.name)),
+            key=lambda path: int(path.stem.partition("-")[0]),
+        )
+        if max_shards is not None:
             filenames = filenames[:max_shards]
-
-        for filename in tqdm(filenames, unit="shard"):
-            stem = filename.removesuffix(".parquet")
-            shards.append(
-                FingerprintedShard(
-                    first_key=int(stem.partition("-")[0]),
-                    name=stem,
-                    table_path=os.path.join(directory, "parquet", stem + ".parquet"),
-                    smiles_path=os.path.join(directory, "smiles", stem + ".smi"),
-                    conformers_path=os.path.join(directory, "parquet", stem + ".3D.parquet"),
-                )
+        shards = [
+            FingerprintedShard(
+                first_key=int(path.stem.partition("-")[0]),
+                name=path.stem,
+                table_path=path,
+                smiles_path=root / "smiles" / f"{path.stem}.smi",
+                conformers_path=path.with_suffix(".3D.parquet"),
             )
-
-        print(f"Fetched {len(shards)} shards")
-        return FingerprintedDataset(directory=directory, shards=shards, shape=shape)
+            for path in filenames
+        ]
+        return cls(directory=root, shards=shards, shape=shape)
 
     def shard_containing(self, key: int) -> FingerprintedShard:
         """Find the shard containing a given key/index, or raise if none does."""
         for shard in self.shards:
-            if shard.first_key <= key < shard.first_key + SHARD_SIZE:
+            offset = key - shard.first_key
+            if 0 <= offset < SHARD_SIZE and offset < shard.num_rows:
                 return shard
         raise KeyError(f"No shard contains key {key}")
 
@@ -299,98 +293,261 @@ class FingerprintedDataset:
         max_rows: int,
         shape: FingerprintShape | None = None,
         shuffle: bool = False,
-    ) -> tuple[list[str], list[int], np.ndarray]:
-        """Load the first N rows from the dataset for preview and testing.
+    ) -> tuple[npt.NDArray[np.object_], npt.NDArray[np.uint64], npt.NDArray[np.uint8]] | None:
+        """Read the first rows available locally without opening a graph.
 
         Args:
-            max_rows: Maximum number of molecules to load
-            shape: Fingerprint configuration (uses dataset default if None)
-            shuffle: Whether to randomly shuffle the results
+            max_rows: Maximum number of molecules to read.
+            shape: Fingerprint columns to read, defaulting to the dataset shape or ECFP4.
+            shuffle: Apply a deterministic shuffle to the rows selected for the preview.
 
         Returns:
-            Tuple of (SMILES strings, keys, fingerprint matrix)
+            Arrays of SMILES, collection row addresses, and packed fingerprints,
+            or `None` when the collection has no directory.
         """
-
         if self.directory is None:
             return None
+        if max_rows < 0:
+            raise ValueError("max_rows must be nonnegative")
+        shape = shape or self.shape or FingerprintShape(include_ecfp4=True)
+        columns = list(shape.columns())
+        projection = ["smiles", *(name for name, _, _ in columns)]
 
-        shape = shape or self.shape
-        entries = list(islice(self._iter_entries(shape), max_rows))
-
-        smiles = np.array([entry.smiles for entry in entries], dtype=object)
-        keys = np.arange(len(entries), dtype=np.uint64)
-        fingers = np.vstack([entry.fingerprint for entry in entries])
+        total = 0
+        for shard in self.shards:
+            if total == max_rows:
+                break
+            total = min(max_rows, total + shard.num_rows)
+        smiles = np.empty(total, dtype=object)
+        keys = np.empty(total, dtype=np.uint64)
+        fingers = np.zeros((total, shape.nbytes), dtype=np.uint8)
+        position = 0
+        for shard in self.shards:
+            if position == total:
+                break
+            with pq.ParquetFile(shard.table_path) as file:
+                local_row = 0
+                for block in file.iter_batches(batch_size=min(total - position, BATCH_SIZE), columns=projection):
+                    batch = block.slice(0, total - position)
+                    rows = batch.num_rows
+                    target = slice(position, position + rows)
+                    smiles[target] = batch["smiles"].to_pylist()
+                    first = shard.first_key + local_row
+                    keys[target] = np.arange(first, first + rows, dtype=np.uint64)
+                    for name, offset, width in columns:
+                        values = batch[name]
+                        if values.null_count:
+                            raise ValueError(f"{name} has missing fingerprints in {shard.table_path}")
+                        packed = np.frombuffer(
+                            values.buffers()[1], dtype=np.uint8, offset=values.offset * width, count=rows * width
+                        ).reshape(rows, width)
+                        fingers[target, offset : offset + width] = packed
+                    position += rows
+                    local_row += rows
+                    if position == total:
+                        break
         if shuffle:
-            permutation = np.random.default_rng(SEED).permutation(len(entries))
+            permutation = np.random.default_rng(SEED).permutation(total)
             smiles, keys, fingers = smiles[permutation], keys[permutation], fingers[permutation]
         return smiles, keys, fingers
 
-    def _iter_entries(self, shape: FingerprintShape):
-        """Yield every entry across all shards in on-disk order."""
-        for shard in self.shards:
-            table = shard.load_table()
-            for row in range(len(table)):
-                yield FingerprintedEntry.from_table_row(table, row, shape)
+    def _graph_path(self, name: Literal["ecfp4", "chamfer"]) -> Path:
+        if self.directory is None:
+            raise ValueError("A collection directory is required to open a graph")
+        return Path(self.directory) / f"index-{name}.safegraphs"
 
-    def graph(self, name: str = "ecfp4", residency: str = "ram") -> tuple:
+    @overload
+    def graph(
+        self, name: Literal["ecfp4"] = "ecfp4", residency: GraphResidency = "ram"
+    ) -> tuple[DenseIndex, Executor]: ...
+
+    @overload
+    def graph(self, name: Literal["chamfer"], residency: GraphResidency = "ram") -> tuple[ShapesIndex, Executor]: ...
+
+    def graph(
+        self, name: Literal["ecfp4", "chamfer"] = "ecfp4", residency: GraphResidency = "ram"
+    ) -> tuple[DenseIndex | ShapesIndex, Executor]:
         """The `index-<name>.safegraphs` graph, `ecfp4` or `chamfer`, and its executor, cached per residency."""
-        import usearch
-
-        if (name, residency) not in self.graphs:
-            kind = {"ecfp4": usearch.DenseIndex, "chamfer": usearch.ShapesIndex}[name]
-            path = os.path.join(self.directory, f"index-{name}.safegraphs")
-            self.graphs[name, residency] = open_graph(kind, path, residency)
-        return self.graphs[name, residency]
+        path = self._graph_path(name)
+        executor = _cached_executor(self._executors, residency)
+        if name == "ecfp4":
+            return _cached_graph(self._dense, DenseIndex, path, residency, executor), executor
+        if name == "chamfer":
+            return _cached_graph(self._shapes, ShapesIndex, path, residency, executor), executor
+        raise ValueError(f"Unknown molecule graph: {name}")
 
     def search(
         self,
         smiles: str,
         count: int = 10,
         expansion: int = 0,
-        residency: str = "ram",
-    ) -> list[tuple[bytes, float]]:
+        residency: GraphResidency = "ram",
+    ) -> list[SearchMatch]:
         """Molecules nearest to `smiles` in the ECFP4 graph as `(key, Hamming distance)`."""
-        import usearch
+        return self.search_batch([smiles], count, expansion, residency)[0]
 
-        index, executor = self.graph("ecfp4", residency)
-        _, ecfp4, _ = smiles_to_maccs_ecfp4_fcfp4(smiles)
-        arena = usearch.Arena(executor)
-        matches = index.on(executor).search(ecfp4[np.newaxis], count, arena, expansion_factor=expansion)
-        return [(match[0].bytes, float(match[1])) for match in matches[0]]
+    def search_batch(
+        self,
+        smiles: list[str],
+        count: int = 10,
+        expansion: int = 0,
+        residency: GraphResidency = "ram",
+    ) -> list[list[SearchMatch]]:
+        """Search ECFP4 fingerprints in one call, returning one list of matches per SMILES."""
+        fingerprints = np.empty((len(smiles), MORGAN_BYTES), dtype=np.uint8)
+        for row, query in enumerate(smiles):
+            molecule = Chem.MolFromSmiles(query)
+            if molecule is None:
+                raise ValueError(f"Invalid SMILES at query {row}")
+            fingerprints[row] = packed_ecfp4(molecule)
+        return self.search_fingerprints(fingerprints, count, expansion, residency)
+
+    def search_fingerprints(
+        self,
+        fingerprints: npt.NDArray[np.uint8],
+        count: int = 10,
+        expansion: int = 0,
+        residency: GraphResidency = "ram",
+        *,
+        executor: Executor | None = None,
+        arena: Arena | None = None,
+    ) -> list[list[SearchMatch]]:
+        """Search a C-contiguous uint8 matrix with one 256-byte ECFP4 fingerprint per row.
+
+        Pass a compatible executor and arena to reuse native resources between calls.
+        The returned keys and distances remain valid when the arena is reused.
+        """
+        if (
+            fingerprints.dtype != np.uint8
+            or fingerprints.ndim != 2
+            or fingerprints.shape[1] != MORGAN_BYTES
+            or not fingerprints.flags.c_contiguous
+        ):
+            raise ValueError(f"Expected a C-contiguous uint8 matrix with {MORGAN_BYTES} ECFP4 bytes per row")
+        if len(fingerprints) == 0:
+            return []
+        if executor is None:
+            executor = _cached_executor(self._executors, residency)
+        graph = _cached_graph(self._dense, DenseIndex, self._graph_path("ecfp4"), residency, executor)
+        if residency == "vram":
+            if arena is None:
+                arena = Arena(executor)
+            if arena.describe().host_access == HostAccess.REFUSED:
+                raise ValueError("This GPU cannot expose dense matches to Python; use graph() and device buffers")
+        # These host buffers use the buffer protocol so NumPy never receives a device stream.
+        matches = graph.on(executor).search(
+            memoryview(fingerprints), count, arena, expansion_factor=expansion, dtype=Scalar.U1X8
+        )
+        return _owned_matches(matches)
 
     def search_shapes(
         self,
-        points: np.ndarray,
+        points: npt.ArrayLike,
         count: int = 10,
         expansion: int = 0,
-        residency: str = "ram",
-    ) -> list[tuple[bytes, float]]:
-        """Molecules whose lowest-energy conformer is nearest to one `(n, 3)` centered cloud, under Chamfer distance."""
-        import usearch
+        residency: GraphResidency = "ram",
+    ) -> list[SearchMatch]:
+        """Find the lowest-energy conformers nearest to a centered `(n, 3)` cloud by Chamfer distance."""
+        return self.search_shapes_batch([points], count, expansion, residency)[0]
 
-        index, executor = self.graph("chamfer", residency)
-        cloud = np.ascontiguousarray(points, dtype=np.float16)
-        arena = usearch.Arena(executor)
-        matches = index.on(executor).search([cloud], count, arena, expansion_factor=expansion)
-        return [(match[0].bytes, float(match[1])) for match in matches[0]]
+    def search_shapes_batch(
+        self,
+        points: list[npt.ArrayLike],
+        count: int = 10,
+        expansion: int = 0,
+        residency: GraphResidency = "ram",
+    ) -> list[list[SearchMatch]]:
+        """Search centered `(n, 3)` clouds of varying sizes by Chamfer distance.
 
-    def conformer(self, key: int) -> tuple[np.ndarray, float] | None:
-        """Lowest-energy stored conformer for `key` as `(xyz, energy)`, or None when none was produced.
-
-        Coordinates follow the atom order of the molecule's largest fragment after `AddHs`, so they
-        line up with an RDKit molecule rebuilt from the `smiles` column.
+        Returns one list of `(key, distance)` matches per query cloud, in input order.
         """
-        shard = self.shard_containing(key)
-        return shard.load_conformers()[int(key - shard.first_key)]
+        if not points:
+            return []
+        clouds = [memoryview(np.ascontiguousarray(cloud, dtype=np.float16)) for cloud in points]
+        graph, executor = self.graph("chamfer", residency)
+        # Basic VRAM searches already stage scores on the host.
+        arena = Arena() if residency == "vram" else None
+        return _owned_matches(graph.on(executor).search(clouds, count, arena, expansion_factor=expansion))
+
+    def lookup(self, keys: Collection[bytes]) -> dict[bytes, tuple[str, int]]:
+        """Find each requested key's first SMILES and its row address in this collection."""
+        pending = set(keys)
+        found: dict[bytes, tuple[str, int]] = {}
+        wanted = pa.array(list(pending), type=pa.binary(16))
+        for shard in self.shards:
+            if not pending:
+                break
+            row_start = shard.first_key
+            with pq.ParquetFile(shard.table_path) as file:
+                for batch in file.iter_batches(columns=["key", "smiles"]):
+                    batch_keys = batch["key"]
+                    if isinstance(batch_keys, pa.ExtensionArray):
+                        batch_keys = batch_keys.storage
+                    rows = pc.indices_nonzero(pc.is_in(batch_keys, value_set=wanted))
+                    for row in rows.to_pylist():
+                        key = batch_keys[row].as_py()
+                        if key in pending:
+                            found[key] = (batch["smiles"][row].as_py(), row_start + row)
+                            pending.remove(key)
+                    if not pending:
+                        break
+                    row_start += batch.num_rows
+        return found
+
+    def conformer(self, key: int) -> Conformer | None:
+        """Read the lowest-energy conformer at a collection row address.
+
+        Returns `(xyz, energy)` or `None` when the local shard has no geometry for the row.
+        The centered coordinates are in angstroms and follow the atom order of the
+        molecule's largest fragment after RDKit's `AddHs`. Energy is in kcal/mol.
+        """
+        return self.conformers([key])[key]
+
+    def conformers(self, rows: Collection[int]) -> dict[int, Conformer | None]:
+        """Read the lowest-energy conformer for each requested collection row address.
+
+        Each relevant Parquet row group is read once. The result maps addresses to
+        `(xyz, energy)` or `None` with the same conventions as `conformer`.
+        """
+        by_file: dict[Path, list[tuple[int, int]]] = defaultdict(list)
+        found: dict[int, Conformer | None] = dict.fromkeys(rows)
+        for row in found:
+            shard = self.shard_containing(row)
+            by_file[Path(shard.conformers_path)].append((row - shard.first_key, row))
+
+        for path, requested in by_file.items():
+            if not path.is_file():
+                continue
+            with pq.ParquetFile(path) as file:
+                starts = _row_group_starts(file)
+                by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
+                for local, row in requested:
+                    group, offset = _row_in_group(starts, local)
+                    by_group[group].append((offset, row))
+
+                for group, entries in by_group.items():
+                    table = file.read_row_group(group, columns=["points", "n_atoms", "energies"])
+                    for offset, row in entries:
+                        energy = table["energies"][offset]
+                        if not energy.is_valid or len(energy.values) == 0:
+                            continue
+                        n_atoms = table["n_atoms"][offset].as_py()
+                        points = table["points"][offset].values.slice(0, n_atoms).flatten()
+                        cloud = points.to_numpy(zero_copy_only=True).reshape(-1, 3).copy()
+                        found[row] = (cloud, float(energy.values[0].as_py()))
+        return found
 
     def __len__(self) -> int:
-        return sum(pq.read_metadata(shard.table_path).num_rows for shard in self.shards)
+        return sum(shard.num_rows for shard in self.shards)
 
     def random_smiles(self) -> str:
         """Get a random SMILES string from the dataset."""
-        shard = random.choice(self.shards)
-        row = random.randrange(pq.read_metadata(shard.table_path).num_rows)
-        return read_row(shard.table_path, row)["smiles"][0].as_py()
+        sizes = [shard.num_rows for shard in self.shards]
+        if not any(sizes):
+            raise ValueError("The collection has no local molecule rows")
+        shard = random.choices(self.shards, weights=sizes, k=1)[0]
+        row = random.randrange(shard.num_rows)
+        return cast("str", read_row(shard.table_path, row, columns=["smiles"])["smiles"][0].as_py())
 
 
 def sequence_key(sequence: str) -> bytes:
@@ -403,92 +560,112 @@ def pair_key(heavy: str, light: str) -> bytes:
     return hashlib.md5(sequence_key(heavy) + sequence_key(light)).digest()
 
 
-def read_row(path: os.PathLike, row: int) -> pa.Table:
+def _row_group_starts(file: pq.ParquetFile) -> list[int]:
+    counts = (file.metadata.row_group(group).num_rows for group in range(file.num_row_groups))
+    return list(accumulate(counts, initial=0))
+
+
+def _row_in_group(starts: list[int], row: int) -> tuple[int, int]:
+    if not 0 <= row < starts[-1]:
+        raise IndexError(f"Row {row} outside {starts[-1]} rows")
+    group = bisect.bisect_right(starts, row) - 1
+    return group, row - starts[group]
+
+
+def read_row(path: GraphPath, row: int, columns: list[str] | None = None) -> pa.Table:
     """Single-row table at `row` of a Parquet file, decoding only the row group that holds it."""
-    file = pq.ParquetFile(path)
-    for group in range(file.num_row_groups):
-        group_rows = file.metadata.row_group(group).num_rows
-        if row < group_rows:
-            return file.read_row_group(group).slice(row, 1)
-        row -= group_rows
-    raise IndexError(f"Row past the end of {path}")
+    with pq.ParquetFile(path) as file:
+        group, offset = _row_in_group(_row_group_starts(file), row)
+        return file.read_row_group(group, columns=columns).slice(offset, 1)
 
 
 @dataclass
 class SequenceDataset:
     """Row-addressed reader for the `alphafold`, `oas-unpaired` and `oas-paired` sequence subsets."""
 
-    directory: os.PathLike
+    directory: GraphPath
     stems: list[str]
     starts: list[int]
-    graphs: dict[str, tuple] = field(default_factory=dict, repr=False)
+    row_counts: list[int] = field(default_factory=list, kw_only=True)
+    checkpoint: GraphPath | None = field(default=None, kw_only=True)
+    _executors: dict[GraphResidency, Executor] = field(default_factory=dict, init=False, repr=False)
+    _graphs: dict[GraphResidency, SequenceIndex] = field(default_factory=dict, init=False, repr=False)
 
-    @staticmethod
-    def open(directory: os.PathLike) -> SequenceDataset:
+    def __post_init__(self) -> None:
+        if len(self.starts) == len(self.stems) + 1 and not self.row_counts:
+            self.row_counts = [end - start for start, end in pairwise(self.starts)]
+            self.starts = self.starts[:-1]
+
+    @classmethod
+    def open(cls, directory: GraphPath, *, checkpoint: GraphPath | None = None) -> Self:
         """List the 2D stems under `directory/parquet` and their row counts from the Parquet footers."""
-        filenames = sorted(f for f in os.listdir(os.path.join(directory, "parquet")) if is_fingerprint_shard(f))
-        stems = [filename.removesuffix(".parquet") for filename in filenames]
-        starts = [0]
-        for filename in filenames:
-            starts.append(starts[-1] + pq.read_metadata(os.path.join(directory, "parquet", filename)).num_rows)
-        return SequenceDataset(directory=directory, stems=stems, starts=starts)
+        root = Path(directory)
+        files = sorted(
+            (path for path in (root / "parquet").iterdir() if is_fingerprint_shard(path.name)),
+            key=lambda path: int(path.stem.partition("-")[0]),
+        )
+        return cls(
+            root,
+            [path.stem for path in files],
+            [int(path.stem.partition("-")[0]) for path in files],
+            row_counts=[pq.read_metadata(path).num_rows for path in files],
+            checkpoint=checkpoint,
+        )
 
     def __len__(self) -> int:
-        return self.starts[-1]
+        return sum(self.row_counts)
 
     def locate(self, index: int) -> tuple[str, int]:
         """Stem holding the dataset-wide row `index` and the row's position inside it."""
-        if not 0 <= index < len(self):
-            raise IndexError(f"Row {index} outside {len(self)} rows")
         position = bisect.bisect_right(self.starts, index) - 1
-        return self.stems[position], index - self.starts[position]
+        if position < 0 or (offset := index - self.starts[position]) >= self.row_counts[position]:
+            raise IndexError(f"Row {index} is outside the downloaded stems")
+        return self.stems[position], offset
 
-    def row(self, index: int) -> dict:
+    def row(self, index: int) -> dict[str, object]:
         """All 2D columns of one row, with dictionary columns decoded to strings."""
         stem, row = self.locate(index)
-        return read_row(os.path.join(self.directory, "parquet", stem + ".parquet"), row).to_pylist()[0]
+        table = read_row(Path(self.directory) / "parquet" / f"{stem}.parquet", row)
+        return cast("dict[str, object]", table.to_pylist()[0])
 
-    def structure(self, index: int) -> tuple[np.ndarray, np.ndarray | None]:
+    def structure(self, index: int) -> tuple[npt.NDArray[np.float16], npt.NDArray[np.uint8] | None]:
         """Cα coordinates of an `alphafold` row as `(n, 3)` float16 and its per-residue pLDDT, None when absent."""
         stem, row = self.locate(index)
-        table = read_row(os.path.join(self.directory, "parquet", stem + ".3D.parquet"), row)
-        points = np.asarray(pc.list_flatten(pc.list_flatten(table["points"])), dtype=np.float16).reshape(-1, 3)
-        if "plddt" not in table.column_names:
+        path = Path(self.directory) / "parquet" / f"{stem}.3D.parquet"
+        with pq.ParquetFile(path) as file:
+            group, offset = _row_in_group(_row_group_starts(file), row)
+            columns = ["points", "plddt"] if "plddt" in file.schema_arrow.names else ["points"]
+            table = file.read_row_group(group, columns=columns)
+        points = table["points"][offset].values.flatten().to_numpy(zero_copy_only=True).reshape(-1, 3).copy()
+        if "plddt" not in columns or not table["plddt"][offset].is_valid:
             return points, None
-        return points, np.asarray(pc.list_flatten(table["plddt"]), dtype=np.uint8)
+        return points, table["plddt"][offset].values.to_numpy(zero_copy_only=True).copy()
 
     @property
     def graph_path(self) -> str:
-        """Needleman-Wunsch graph under BLOSUM62 over the distinct keys, opened by `graph`.
+        """Protein-alignment graph under BLOSUM62 over the distinct keys, opened by `graph`.
 
-        Large subsets keep a JSON manifest at this path beside its `index-nw-0000k-of-0000n.safegraphs` parts.
+        Large subsets keep a JSON manifest beside its graph parts.
         """
-        return os.path.join(self.directory, "index-nw.safegraphs")
+        if self.checkpoint is not None:
+            return os.fspath(self.checkpoint)
+        return os.fspath(Path(self.directory) / "index-protein-alignment.safegraphs")
 
-    def graph(self, residency: str = "ram") -> tuple:
-        """The Needleman-Wunsch graph and its executor, cached per residency."""
-        import usearch
-
-        if residency not in self.graphs:
-            self.graphs[residency] = open_graph(usearch.SequenceIndex, self.graph_path, residency)
-        return self.graphs[residency]
+    def graph(self, residency: GraphResidency = "ram") -> tuple[SequenceIndex, Executor]:
+        """The protein-alignment graph and its executor, cached per residency."""
+        executor = _cached_executor(self._executors, residency)
+        return _cached_graph(self._graphs, SequenceIndex, self.graph_path, residency, executor), executor
 
     def search(
         self,
         sequences: list[str],
         count: int = 10,
         expansion: int = 0,
-        residency: str = "ram",
-    ) -> list[list[tuple[bytes, float]]]:
-        """Nearest distinct sequences to each query as `(key, Needleman-Wunsch distance)`, one list per query."""
-        import usearch
-
-        index, executor = self.graph(residency)
-        arena = usearch.Arena(executor)
-        matches = index.on(executor).search(sequences, count, arena, expansion_factor=expansion)
-        return [[(match[0].bytes, float(match[1])) for match in matches[query]] for query in range(len(sequences))]
-
-
-if __name__ == "__main__":
-    dataset = FingerprintedDataset.open("data/example")
-    print(dataset.search("C"))
+        residency: GraphResidency = "ram",
+    ) -> list[list[SearchMatch]]:
+        """Nearest distinct sequences to each query as `(key, alignment distance)`, one list per query."""
+        if not sequences:
+            return []
+        graph, executor = self.graph(residency)
+        arena = Arena() if residency == "vram" else None
+        return _owned_matches(graph.on(executor).search(sequences, count, arena, expansion_factor=expansion))

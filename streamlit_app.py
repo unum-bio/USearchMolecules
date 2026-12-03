@@ -4,108 +4,92 @@ Search for similar molecules using SMILES notation and view results in an intera
 3D viewer. Uses USearch for fast approximate nearest neighbor search on molecular
 fingerprints, with 3Dmol.js for WebGL-based molecular visualization.
 
-Geometry comes from the dataset's own `*.3D.parquet` shards — ETKDG-embedded and
-MMFF94-relaxed ahead of time — and is only re-derived in the browser session for a
-query molecule that isn't in the corpus.
+Geometry comes from the dataset's own `*.3D.parquet` shards. When a stored
+conformer is unavailable, the viewer embeds the molecule for the current search.
 
 Run with:
     uv run streamlit run streamlit_app.py
 
 Learn more:
+- Shape search in USearchMolecules: https://www.unum.cloud/blog/search-billion-molecules-without-embeddings
 - SMILES: https://en.wikipedia.org/wiki/Simplified_molecular-input_line-entry_system
 - Streamlit: https://docs.streamlit.io
 - 3Dmol.js: https://3dmol.csb.pitt.edu
+
+Project: USearchMolecules
+File: streamlit_app.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
+from __future__ import annotations
+
 import json
+import os
+import sys
+from dataclasses import dataclass
+from html import escape
+from time import perf_counter
+from typing import Literal, cast
 
 import numkong as nk
 import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
+from numpy.typing import NDArray
 from rdkit import Chem
-from rdkit.Chem import AllChem, rdFMCS
+from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 from rdkit.Chem.MolStandardize import rdMolStandardize
-from rdkit.Geometry import Point3D
-from usearch.eval import measure_seconds
+from usearch import Arena, Executor
 
-from usearchmolecules.dataset import FingerprintedDataset, shape_mixed
+from usearchmolecules.dataset import Conformer, FingerprintedDataset
+from usearchmolecules.to_fingerprint import packed_ecfp4
 
 TILES = 4  # One query molecule and its three nearest neighbours
 GRID_HEIGHT = 800  # Pixels; `components.html` cannot size its own iframe to the viewport
-MCS_TIMEOUT = 1  # Seconds before a common-substructure search gives up on a pair
-# Fewer atoms superimpose more easily, so RMSD flatters a thin match: across a sample, pairs
-# sharing six atoms or fewer aligned to 0.15 A against 1.07 A for twelve or more. Requiring the
-# correspondence to cover half the query keeps the comparison between molecules that mostly overlap.
-MCS_MIN_COVERAGE = 0.5
 
-st.set_page_config(
-    page_icon="⚗️",
-    page_title="USearchMolecules",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-st.title("USearchMolecules")
 
-max_results = st.sidebar.slider("Similar Molecules to Fetch", 1, 1000, 100)
+@dataclass(slots=True)
+class RerankScratch:
+    distances: NDArray[np.float32] | nk.Tensor
+    workspace: NDArray[np.uint8]
+    gpu: nk.Capability | None
 
-st.sidebar.caption(
-    "Only the top 3 are shown. More are fetched to catch collisions, since different molecules "
-    "can share a MACCS or ECFP4 fingerprint."
-)
 
-# Stepped by 16 because a queue one slot deeper changes nothing a reader could notice.
-expansion_search = st.sidebar.slider("Expansion Factor for Search", 16, 8192, 4096, step=16)
+@dataclass(frozen=True, slots=True)
+class Tile:
+    smiles: str
+    molblock: str | None
+    provenance: str
+    score: str
 
-st.sidebar.caption(
-    "Depth of the priority queue during HNSW traversal. Higher is more accurate; 1024 and above "
-    "reaches over 99% on billion-scale collections."
-)
 
-rerank_depth = st.sidebar.slider("Candidates to Rerank by Shape", 0, 200, 50)
-
-st.sidebar.caption(
-    "Reorders candidates by Kabsch RMSD over the substructure they share with the query, so how a "
-    "molecule sits in space breaks ties its fingerprint cannot. 0 ranks by fingerprint alone."
-)
-
-spin = st.sidebar.toggle("Spin the molecules", value=True)
-zoom = st.sidebar.toggle("Zoom with the scroll wheel", value=False)
-
-st.sidebar.caption("Dragging always rotates. Zoom is off by default so the wheel scrolls the page.")
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    backend: str
+    seconds: float
+    match_count: int
+    reranked: bool
+    tiles: tuple[Tile, ...]
 
 
 @st.cache_resource
-def get_dataset():
+def get_dataset(directory: str) -> FingerprintedDataset:
     """Load and cache the molecular dataset with USearch index."""
-    return FingerprintedDataset.open("data/example", shape=shape_mixed)
+    return FingerprintedDataset.open(directory)
 
 
 @st.cache_resource
-def get_fragment_chooser():
+def get_fragment_chooser() -> rdMolStandardize.LargestFragmentChooser:
     """The pipeline's own fragment choice, so rebuilt molecules match the stored coordinates."""
     return rdMolStandardize.LargestFragmentChooser(preferOrganic=True)
 
 
-data = get_dataset()
-# Outside `get_dataset`, or the cached loader would pin whatever the slider read on first run.
-data.index.expansion_search = expansion_search
+def stored_molecule(molecule: Chem.Mol, coordinates: NDArray[np.float16]) -> Chem.Mol | None:
+    """Rebuild the largest fragment with explicit hydrogens to match the stored atom order.
 
-
-def stored_molecule(smiles: str, key: int) -> Chem.Mol | None:
-    """Rebuild `smiles` around the conformer stored for `key`, or None when the shards hold none.
-
-    Stored coordinates cover the largest fragment after `AddHs`, so the molecule has to be
-    reduced the same way before its atoms will line up with them.
+    Return `None` if the resulting atom count differs from the stored coordinate count.
     """
-    stored = data.conformer(key)
-    if stored is None:
-        return None
-    coordinates, _energy = stored
-
-    molecule = Chem.MolFromSmiles(smiles)
-    if molecule is None:
-        return None
     if len(Chem.GetMolFrags(molecule)) > 1:
         molecule = get_fragment_chooser().choose(molecule)
         Chem.SanitizeMol(molecule)
@@ -114,166 +98,232 @@ def stored_molecule(smiles: str, key: int) -> Chem.Mol | None:
         return None
 
     conformer = Chem.Conformer(molecule.GetNumAtoms())
-    for atom, (x, y, z) in enumerate(np.asarray(coordinates, dtype=np.float64)):
-        conformer.SetAtomPosition(atom, Point3D(x, y, z))
+    conformer.SetPositions(np.asarray(coordinates, dtype=np.float64))
     molecule.AddConformer(conformer, assignId=True)
     return molecule
 
 
-def embedded_molecule(smiles: str) -> Chem.Mol | None:
-    """Fall back to a fresh ETKDG embedding for a molecule the corpus doesn't cover."""
-    molecule = Chem.MolFromSmiles(smiles)
-    if molecule is None:
-        return None
+def embedded_molecule(molecule: Chem.Mol) -> Chem.Mol | None:
+    """Generate a fresh conformer with ETKDG and relax it with MMFF94 when available."""
     molecule = Chem.AddHs(molecule)
-    if AllChem.EmbedMolecule(molecule) != 0:
+    if rdDistGeom.EmbedMolecule(molecule) != 0:
         return None
-    AllChem.MMFFOptimizeMolecule(molecule, maxIters=200)
+    rdForceFieldHelpers.MMFFOptimizeMolecule(molecule, maxIters=200)
     return molecule
 
 
-def geometry(smiles: str, key: int | None) -> tuple[Chem.Mol | None, str]:
-    """A renderable molecule for `smiles` plus a label saying where its coordinates came from."""
-    if key is not None:
-        molecule = stored_molecule(smiles, key)
-        if molecule is not None:
-            _coordinates, energy = data.conformer(key)
-            return molecule, f"MMFF94 relaxed · {energy:.1f} kcal/mol"
-    return embedded_molecule(smiles), "ETKDG · embedded in this session"
+def geometry(molecule: Chem.Mol | None, stored: Conformer | None) -> tuple[Chem.Mol | None, str]:
+    """Return a renderable molecule and the source of its coordinates."""
+    if molecule is not None:
+        if stored is not None:
+            coordinates, energy = stored
+            rebuilt = stored_molecule(molecule, coordinates)
+            if rebuilt is not None:
+                return rebuilt, f"MMFF94 relaxed · {energy:.1f} kcal/mol"
+        embedded = embedded_molecule(molecule)
+        if embedded is not None:
+            return embedded, "ETKDG · embedded in this session"
+    return None, "Geometry unavailable"
 
 
-def shape_rmsd(query: Chem.Mol, hit: Chem.Mol) -> tuple[float, int] | None:
-    """Kabsch RMSD in Angstroms and the atom count it was measured over, or None if incomparable.
+def heavy_atom_coordinates(molecule: Chem.Mol) -> NDArray[np.float16]:
+    """Extract heavy-atom positions for direct shape comparison."""
+    atoms = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetAtomicNum() > 1]
+    return np.asarray(molecule.GetConformer().GetPositions(), dtype=np.float16)[atoms]
 
-    Both molecules must be hydrogen-free and carry a conformer. Kabsch consumes a one-to-one
-    correspondence, which two different molecules do not have until a maximum common substructure
-    supplies one; a pair sharing too little of the query is reported as incomparable rather than
-    scored, because a short correspondence superimposes well no matter how unlike the molecules are.
+
+def chamfer_distances(
+    query: NDArray[np.float16],
+    clouds: list[NDArray[np.float16]],
+    residency: Literal["ram", "vram"],
+) -> list[float]:
+    """Compare the query's heavy-atom cloud with each candidate cloud in input order.
+
+    Reuses the session's output buffer and CPU workspace for the selected residency.
     """
-    # Three non-collinear points already fix a rotation, so that is the floor coverage cannot go under.
-    floor = max(3, round(MCS_MIN_COVERAGE * query.GetNumAtoms()))
-    common = rdFMCS.FindMCS(
-        [query, hit],
-        timeout=MCS_TIMEOUT,
-        ringMatchesRingOnly=True,
-        completeRingsOnly=True,
-    )
-    if common.canceled or common.numAtoms < floor:
-        return None
+    scratch_key = f"rerank_scratch_{residency}"
+    scratch: RerankScratch | None = st.session_state.get(scratch_key)
+    if scratch is None or scratch.distances.shape[0] < len(clouds):
+        distances: NDArray[np.float32] | nk.Tensor
+        if residency == "vram":
+            if not nk.count_devices_metal():
+                raise RuntimeError("This NumKong build has no available Apple Metal device")
+            gpu = nk.capabilities_enabled_metal(0)
+            distances = nk.zeros(len(clouds), dtype="float32").copy(capabilities=gpu)
+        else:
+            gpu = None
+            distances = np.empty(len(clouds), dtype=np.float32)
+        workspace = scratch.workspace if scratch is not None else np.empty(0, dtype=np.uint8)
+        scratch = RerankScratch(distances, workspace, gpu)
+        st.session_state[scratch_key] = scratch
 
-    pattern = Chem.MolFromSmarts(common.smartsString)
-    query_atoms = query.GetSubstructMatch(pattern)
-    hit_atoms = hit.GetSubstructMatch(pattern)
-    if not query_atoms or len(query_atoms) != len(hit_atoms):
-        return None
+    packed_query = nk.shapes_pack(query, dtype="f16")
+    packed_candidates = nk.shapes_pack(tuple(clouds), dtype="f16", threads=0)
+    # Slice before reshaping so the result has the exact row stride the kernel expects.
+    out = scratch.distances[: len(clouds)].reshape(1, len(clouds))
 
-    query_xyz = query.GetConformer().GetPositions()[list(query_atoms)]
-    hit_xyz = hit.GetConformer().GetPositions()[list(hit_atoms)]
-    alignment = nk.kabsch(
-        np.ascontiguousarray(query_xyz, dtype=np.float16),
-        np.ascontiguousarray(hit_xyz, dtype=np.float16),
-    )
-    return float(alignment.rmsd), len(query_atoms)
-
-
-if "query_smiles" not in st.session_state:
-    # Seeded once. Re-rolling it every rerun would change the widget's identity and throw away
-    # whatever the visitor typed, leaving the box searchable only by accident.
-    st.session_state.query_smiles = data.random_smiles()
-
-if st.sidebar.button("Random molecule"):
-    st.session_state.query_smiles = data.random_smiles()
-
-query_smiles = st.text_input("Enter a valid SMILES string", key="query_smiles")
-
-# The same strict parse the fingerprinting path runs, so nothing slips through to a traceback.
-if Chem.MolFromSmiles(query_smiles) is None:
-    st.error("Provided SMILES isn't valid according to RDKit")
-    st.stop()
-
-seconds, results = measure_seconds(lambda: data.search(query_smiles, max_results))
-
-results_smiles: list[str] = []
-results_keys: list[int] = []
-results_scores: list[float] = []
-query_key: int | None = None
-for key, smiles, distance in results:
-    if smiles == query_smiles:
-        query_key = key
+    if scratch.gpu is None:
+        needed = nk.chamfers_packed_workspace(packed_query, packed_candidates, threads=0).fastest_bytes
+        if scratch.workspace.nbytes < needed:
+            scratch.workspace = np.empty(needed, dtype=np.uint8)
+        nk.chamfers_packed(
+            packed_query, packed_candidates, out=out, workspace=scratch.workspace if needed else None, threads=0
+        )
     else:
-        results_smiles.append(smiles)
-        results_keys.append(key)
-        results_scores.append(distance)
+        packed_query = packed_query.copy(scratch.gpu)
+        packed_candidates = packed_candidates.copy(scratch.gpu)
+        nk.chamfers_packed(packed_query, packed_candidates, out=out)
+        nk.synchronize(scratch.gpu)
+    return cast(list[float], np.asarray(out)[0].tolist())
 
-shown = min(TILES - 1, len(results_smiles))
-st.success(f"Found {len(results)} similar molecules in {seconds:.3f} seconds. Showing top {shown}")
-if shown == 0:
-    st.warning("No neighbours left to show. Raise 'Similar Molecules to Fetch' in the sidebar.")
+
+def search_molecules(
+    data: FingerprintedDataset,
+    query: str,
+    count: int,
+    expansion: int,
+    rerank_depth: int,
+    backend: str,
+) -> SearchResult:
+    molecule = Chem.MolFromSmiles(query)
+    if molecule is None or molecule.GetNumAtoms() == 0:
+        raise ValueError("Enter a valid SMILES string containing at least one atom")
+    query_smiles = Chem.MolToSmiles(molecule)
+    residency: Literal["ram", "vram"] = "vram" if backend == "Apple Metal" else "ram"
+    if residency == "vram" and sys.platform != "darwin":
+        raise RuntimeError("Apple Metal requires macOS")
+
+    resource_key = f"search_resources_{residency}"
+    if resource_key not in st.session_state:
+        # The viewer submits one query at a time.
+        executor = Executor.for_vram() if residency == "vram" else Executor.for_ram(threads=1)
+        st.session_state[resource_key] = executor, Arena(executor)
+    executor, arena = st.session_state[resource_key]
+    started = perf_counter()
+    matches = data.search_fingerprints(
+        packed_ecfp4(molecule).reshape(1, -1), count, expansion, residency, executor=executor, arena=arena
+    )[0]
+    seconds = perf_counter() - started
+    rows = data.lookup([key for key, _ in matches])
+
+    hits: list[tuple[str, int, float]] = []
+    query_row: int | None = None
+    for key, distance in matches:
+        if (hit := rows.get(key)) is None:
+            continue
+        smiles, row = hit
+        if (
+            distance == 0
+            and (matching_molecule := Chem.MolFromSmiles(smiles)) is not None
+            and Chem.MolToSmiles(matching_molecule) == query_smiles
+        ):
+            if query_row is None:
+                query_row = row
+            continue
+        hits.append((smiles, row, distance))
+
+    window = hits[: max(rerank_depth, TILES - 1)]
+    conformer_rows = {row for _, row, _ in window}
+    if query_row is not None:
+        conformer_rows.add(query_row)
+    conformers = data.conformers(conformer_rows)
+    query_molecule, query_provenance = geometry(molecule, conformers.get(query_row) if query_row is not None else None)
+    query_cloud = heavy_atom_coordinates(query_molecule) if rerank_depth and query_molecule is not None else None
+    if query_cloud is None or not len(query_cloud):
+        rerank_depth = 0
+        window = window[: TILES - 1]
+    rendered = [geometry(Chem.MolFromSmiles(smiles), conformers.get(row)) for smiles, row, _ in window]
+
+    shape_distances: dict[int, float] = {}
+    if rerank_depth and query_cloud is not None:
+        candidates = []
+        clouds = []
+        for index, (candidate, _) in enumerate(rendered[:rerank_depth]):
+            if candidate is not None and len(cloud := heavy_atom_coordinates(candidate)):
+                candidates.append(index)
+                clouds.append(cloud)
+        if clouds:
+            distances = chamfer_distances(query_cloud, clouds, residency)
+            shape_distances = dict(zip(candidates, distances, strict=True))
+
+    query_molblock = Chem.MolToMolBlock(query_molecule) if query_molecule is not None else None
+    tiles = [Tile(query_smiles, query_molblock, query_provenance, "Query")]
+    order = sorted(range(len(window)), key=lambda index: shape_distances.get(index, float("inf")))
+    for index in order[: TILES - 1]:
+        smiles, _, distance = window[index]
+        candidate, provenance = rendered[index]
+        score = f"Hamming {distance:.0f}"
+        if index in shape_distances:
+            score = f"Chamfer {shape_distances[index]:.2f} · {score}"
+        tiles.append(Tile(smiles, Chem.MolToMolBlock(candidate) if candidate is not None else None, provenance, score))
+    return SearchResult(backend, seconds, len(matches), bool(shape_distances), tuple(tiles))
+
+
+st.set_page_config(page_icon="⚗️", page_title="USearchMolecules", layout="wide", initial_sidebar_state="collapsed")
+st.title("USearchMolecules")
+
+random_query = st.sidebar.button("Random molecule")
+spin = st.sidebar.toggle("Spin the molecules", value=True)
+zoom = st.sidebar.toggle("Zoom with the scroll wheel", value=False)
+
+dataset_directory = os.environ.get("USEARCHMOLECULES_DATA_DIR", "data/example")
+try:
+    data = get_dataset(dataset_directory)
+    if random_query or "query_smiles" not in st.session_state:
+        st.session_state.query_smiles = data.random_smiles()
+except (OSError, IndexError, ValueError) as error:
+    st.error(f"Could not read the collection at {dataset_directory}. {error}")
     st.stop()
 
-query_molecule, query_provenance = geometry(query_smiles, query_key)
+with st.form("search_settings"):
+    query_smiles = st.text_input("SMILES", key="query_smiles")
+    with st.expander("Search settings"):
+        backend = st.radio("Backend", ("CPU", "Apple Metal"), horizontal=True)
+        max_results = st.slider("Fingerprint candidates", 1, 1000, 100)
+        expansion = st.slider("Graph search expansion", 16, 8192, 4096, step=16)
+        rerank_depth = st.slider("Candidates to rerank by shape", 0, 200, 50)
+    submitted = st.form_submit_button("Search")
 
-# Only the reranked window and the shown tiles are ever built, not the whole result list.
-rendered: dict[int, tuple[Chem.Mol | None, str]] = {}
+if submitted or random_query:
+    try:
+        st.session_state.search_result = search_molecules(
+            data, query_smiles, max_results, expansion, rerank_depth, backend
+        )
+    except (OSError, RuntimeError, ValueError, BufferError, LookupError) as error:
+        st.error(f"{backend} search failed. {error}")
 
+result: SearchResult | None = st.session_state.get("search_result")
+if result is None:
+    st.stop()
 
-def rendered_geometry(index: int) -> tuple[Chem.Mol | None, str]:
-    if index not in rendered:
-        rendered[index] = geometry(results_smiles[index], results_keys[index])
-    return rendered[index]
-
-
-order = list(range(len(results_smiles)))
-aligned: dict[int, tuple[float, int] | None] = {}
-if rerank_depth and query_molecule is not None:
-    query_heavy = Chem.RemoveHs(query_molecule)
-    candidates = order[:rerank_depth]
-    progress = st.progress(0.0, "Aligning candidates with Kabsch")
-    for done, i in enumerate(candidates, start=1):
-        molecule, _provenance = rendered_geometry(i)
-        aligned[i] = shape_rmsd(query_heavy, Chem.RemoveHs(molecule)) if molecule is not None else None
-        progress.progress(done / len(candidates), "Aligning candidates with Kabsch")
-    progress.empty()
-    # Incomparable pairs keep their fingerprint order behind everything that did align.
-    # `.get(i, default)` would not do: such a pair stores None, which the default never replaces.
-    order.sort(key=lambda i: (aligned.get(i) is None, (aligned.get(i) or (0.0,))[0]))
-
+shown = len(result.tiles) - 1
+st.success(
+    f"{result.backend} found {result.match_count} fingerprint matches in {result.seconds:.3f} seconds. "
+    f"Showing {shown} neighbours."
+)
+if not shown:
+    st.warning("Fetch more fingerprint candidates or try another query.")
 st.caption(
-    "Each tile is labelled on the left with the geometry it draws, and on the right with its "
-    "distance from the query — Tanimoto over fingerprints, where 0 is an identical fingerprint, "
-    + ("and Kabsch RMSD over the atoms both molecules share." if rerank_depth else "which is also the ranking.")
+    "Fingerprint scores are ECFP4 Hamming distances in bits. "
+    + ("Shape scores are Chamfer distances between heavy-atom clouds." if result.reranked else "")
 )
 
-
-def score_label(i: int) -> str:
-    tanimoto = f"Tanimoto {results_scores[i]:.2f}"
-    match = aligned.get(i)
-    if match is None:
-        return tanimoto
-    rmsd, atoms = match
-    return f"RMSD {rmsd:.2f} \u00c5 over {atoms} atoms \u00b7 {tanimoto}"
-
-
-tiles = [(query_smiles, None, "Query \u00b7 in corpus" if query_key is not None else "Query \u00b7 not in corpus")]
-tiles += [(results_smiles[i], i, score_label(i)) for i in order[:shown]]
-
 tiles_html = ""
-molblocks: list[str | None] = []
-for position, (smiles, index, score) in enumerate(tiles):
-    molecule, provenance = (query_molecule, query_provenance) if index is None else rendered_geometry(index)
-    molblocks.append(Chem.MolToMolBlock(molecule) if molecule is not None else None)
+for position, tile in enumerate(result.tiles):
     # Checkerboard, so neighbouring tiles stay distinguishable without a border.
     alternate = " alternate" if position % 3 else ""
     tiles_html += f"""
         <div class="tile{alternate}">
-            <h3>{smiles}</h3>
+            <h3>{escape(tile.smiles)}</h3>
             <div class="viewer" id="viewer{position}"></div>
             <div class="footer">
-                <span class="badge">{provenance}</span>
-                <span class="badge score">{score}</span>
+                <span class="badge">{escape(tile.provenance)}</span>
+                <span class="badge score">{escape(tile.score)}</span>
             </div>
         </div>
     """
+
+molblocks = json.dumps([tile.molblock for tile in result.tiles]).replace("<", "\\u003c")
 
 # A 2x2 grid of tiles, each holding a centred title, a 3Dmol.js canvas that grows to fill whatever
 # room the tile has, and a footer naming the geometry on the left and the distance on the right.
@@ -356,7 +406,7 @@ components.html(
 
     <script src="https://cdn.jsdelivr.net/npm/3dmol@2.5.5/build/3Dmol-min.js"></script>
     <script>
-        const molblocks = {json.dumps(molblocks)};
+        const molblocks = {molblocks};
         const spin = {json.dumps(spin)};
         const zoom = {json.dumps(zoom)};
 

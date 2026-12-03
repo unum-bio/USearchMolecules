@@ -17,18 +17,26 @@ The -s flag shows print statements, making it clear:
 - When MMFF optimization succeeds vs fails (expected for organometallics)
 - Energy values for optimized conformers
 - Fallback behavior for problematic molecules
+
+Project: USearchMolecules
+File: test.py
+Author: Ash Vardanian
+Date: October 27, 2025
 """
 
 import hashlib
+import os
 from typing import Any
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from rdkit import Chem
+from rdkit.Chem import AllChem
 
-from usearchmolecules.dataset import SequenceDataset, inchikey_of, pair_key, sequence_key
+from usearchmolecules.dataset import FingerprintedDataset, SequenceDataset, inchikey_of, pair_key, sequence_key
 from usearchmolecules.prep_conformers import (
     generate_conformer_etkdg,
     optimize_all_conformers_mmff,
@@ -127,12 +135,11 @@ def print_final_summary():
     """Print final test summary dashboard after all tests complete."""
     yield  # Tests run here
 
-    # Print final summary
-    print_header("TEST SUMMARY", style="bold")
-
-    # Overall statistics
     passed = test_results["passed_tests"]
     total = test_results["total_tests"]
+    if not total:
+        return
+    print_header("CHEMISTRY TEST SUMMARY", style="bold")
     failed = total - passed
 
     status_icon = "✓" if failed == 0 else "⚠"
@@ -619,6 +626,97 @@ class TestInchiKey:
             assert Chem.MolToInchiKey(Chem.MolFromSmiles(smiles)) == inchikey
 
 
+def test_molecule_lookup_and_conformer(tmp_path):
+    parquet = tmp_path / "parquet"
+    parquet.mkdir()
+    stem = parquet / "0000000010-0000000013"
+    first, second = bytes(16), bytes([1]) * 16
+    keys = pa.array([first, first, second], type=pa.binary(16))
+    pq.write_table(pa.table({"key": keys, "smiles": ["C", "C", "O"]}), f"{stem}.parquet", row_group_size=1)
+    clouds = pa.array(
+        [[], [], [[1, 2, 3], [4, 5, 6], [9, 9, 9], [8, 8, 8]]],
+        type=pa.list_(pa.list_(pa.float16(), 3)),
+    )
+    pq.write_table(
+        pa.table({"points": clouds, "n_atoms": [1, 1, 2], "energies": [[], [], [-10.0, -5.0]]}),
+        f"{stem}.3D.parquet",
+        row_group_size=1,
+    )
+    dataset = FingerprintedDataset.open(tmp_path)
+    shard = dataset.shards[0]
+    assert shard.is_complete
+    assert shard.load_table(columns=["smiles"]).column_names == ["smiles"]
+    assert shard.table.column_names == ["key", "smiles"]
+    assert dataset.lookup([second, first, bytes([2]) * 16]) == {first: ("C", 10), second: ("O", 12)}
+    with pytest.raises(KeyError):
+        dataset.conformer(13)
+    conformers = dataset.conformers([10, 12])
+    assert conformers[10] is None
+    xyz, energy = conformers[12]
+    assert xyz.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert energy == -10.0
+    (parquet / f"{stem.name}.3D.parquet").unlink()
+    assert dataset.conformer(12) is None
+
+
+@pytest.fixture(
+    params=[
+        "ram",
+        "nvme",
+        pytest.param(
+            "vram",
+            marks=pytest.mark.skipif(not os.getenv("USEARCHMOLECULES_TEST_VRAM"), reason="Metal run requires opt-in"),
+        ),
+    ],
+)
+def residency(request):
+    return request.param
+
+
+def test_search_fingerprint_and_shape_batches(tmp_path, residency):
+    import usearch
+
+    keys = [UUID(int=1), UUID(int=2)]
+    smiles = ["CCO", "c1ccccc1"]
+    fingerprints = np.stack(
+        [
+            np.packbits(AllChem.GetMorganFingerprintAsBitVect(Chem.MolFromSmiles(query), 2, nBits=2048))
+            for query in smiles
+        ]
+    )
+    index = usearch.DenseIndex.init_ram(2048, usearch.DenseMetric.HAMMING, usearch.Scalar.U1X8)
+    index.reserve(len(keys))
+    index.insert(keys, fingerprints, dtype=usearch.Scalar.U1X8)
+    index.save(tmp_path / "index-ecfp4.safegraphs")
+
+    clouds = [
+        np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float16),
+        np.array([[0, 0, 0], [4, 0, 0], [0, 4, 0], [0, 0, 4]], dtype=np.float16),
+    ]
+    index = usearch.ShapesIndex.init_ram(usearch.ShapesMetric.CHAMFER, usearch.Scalar.F16)
+    index.reserve(len(keys))
+    index.insert(keys, clouds)
+    index.save(tmp_path / "index-chamfer.safegraphs")
+
+    dataset = FingerprintedDataset(tmp_path, [])
+    fingerprints_found = dataset.search_batch(smiles, 1, residency=residency)
+    shapes_found = dataset.search_shapes_batch(clouds, 1, residency=residency)
+    assert [matches[0][0] for matches in shapes_found] == [key.bytes for key in keys]
+    assert dataset.search_fingerprints(fingerprints[::-1].copy(), 1, residency=residency) == fingerprints_found[::-1]
+    assert dataset.search(smiles[0], 1, residency=residency) == fingerprints_found[0]
+    assert dataset.search_shapes(clouds[0], 1, residency=residency) == shapes_found[0]
+    assert fingerprints_found == [[(key.bytes, 0.0)] for key in keys]
+    dense, executor = dataset.graph(residency=residency)
+    shapes, shape_executor = dataset.graph("chamfer", residency)
+    assert executor is shape_executor
+    arena = usearch.Arena(executor)
+    for rows, expected in ((fingerprints, fingerprints_found), (fingerprints[::-1].copy(), fingerprints_found[::-1])):
+        assert dataset.search_fingerprints(rows, 1, residency=residency, executor=executor, arena=arena) == expected
+    if residency == "vram":
+        assert dense.describe().gpu_class.name.startswith("APPLE_METAL")
+        assert shapes.describe().gpu_class.name.startswith("APPLE_METAL")
+
+
 class TestSequenceDataset:
     """Synthetic AlphaFold-shaped stems read back through `SequenceDataset`."""
 
@@ -627,9 +725,8 @@ class TestSequenceDataset:
     def write_stems(self, directory) -> SequenceDataset:
         """Two stems with 2-row groups, the second one's 3D table lacking pLDDT."""
         (directory / "parquet").mkdir()
-        for first, end in [(0, 3), (3, 5)]:
+        for first, end, chunk in [(0, 3, self.sequences[:3]), (8, 12, self.sequences[3:])]:
             stem = directory / "parquet" / f"{first:0>10}-{end:0>10}"
-            chunk = self.sequences[first:end]
             keys = pa.array([sequence_key(sequence) for sequence in chunk], pa.binary(16))
             table = pa.table({"key": keys, "sequence": chunk})
             pq.write_table(table, f"{stem}.parquet", row_group_size=2)
@@ -647,14 +744,16 @@ class TestSequenceDataset:
 
     def test_open_and_row(self, tmp_path):
         dataset = self.write_stems(tmp_path)
-        assert dataset.stems == ["0000000000-0000000003", "0000000003-0000000005"]
+        assert dataset.stems == ["0000000000-0000000003", "0000000008-0000000012"]
         assert len(dataset) == 5
-        for index, sequence in enumerate(self.sequences):
+        for index, sequence in zip((0, 1, 2, 8, 9), self.sequences, strict=True):
             row = dataset.row(index)
             assert row == {"key": sequence_key(sequence), "sequence": sequence}
         with pytest.raises(IndexError):
             dataset.row(5)
-        assert dataset.graph_path == str(tmp_path / "index-nw.safegraphs")
+        with pytest.raises(IndexError):
+            dataset.row(10)
+        assert dataset.graph_path == str(tmp_path / "index-protein-alignment.safegraphs")
 
     def test_structure(self, tmp_path):
         dataset = self.write_stems(tmp_path)
@@ -662,8 +761,26 @@ class TestSequenceDataset:
         assert points.dtype == np.float16 and points.shape == (2, 3)
         assert points.tolist() == [[2, 0, 0], [2, 1, -1]]
         assert plddt.dtype == np.uint8 and plddt.tolist() == [90, 90]
-        points, plddt = dataset.structure(4)
+        points, plddt = dataset.structure(9)
         assert points.shape == (5, 3) and plddt is None
+
+    def test_search(self, tmp_path, residency):
+        import usearch
+
+        dataset = self.write_stems(tmp_path)
+        keys = [UUID(bytes=sequence_key(sequence)) for sequence in self.sequences]
+        graph = usearch.SequenceIndex.init_ram(usearch.SequenceMetric.PROTEIN_ALIGNMENT)
+        graph.reserve(len(keys), payload_bytes=sum(map(len, self.sequences)))
+        graph.insert(keys, self.sequences)
+        graph.save(dataset.graph_path)
+
+        assert dataset.search([], residency=residency) == []
+        hits = dataset.search(list(self.sequences), 1, residency=residency)
+        assert [matches[0][0] for matches in hits] == [key.bytes for key in keys]
+        assert dataset.search([self.sequences[0]], 1, residency=residency) == hits[:1]
+        if residency == "vram":
+            index, _ = dataset.graph(residency)
+            assert index.describe().gpu_class.name.startswith("APPLE_METAL")
 
 
 if __name__ == "__main__":

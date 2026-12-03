@@ -13,7 +13,6 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
-  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Chemistry",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
@@ -38,20 +37,19 @@ version = "3.0.0"
 
 # Minimal dependencies for consuming the dataset (searching, loading)
 dependencies = [
-  "usearch>=2",
-  "stringzilla>=5",
-  "numkong>=7.4.5",
+  "usearch>=3.0.0rc1,<4",
+  "stringzilla>=6.0.0rc1,<7",
+  "numkong>=8.0.0rc1,<9",
   "numpy>=2.1",
   "pyarrow>=25",
+  "rdkit>=2025.03",
   "tqdm>=4",
 ]
 
 # Development dependencies for augmenting/building the dataset
 [project.optional-dependencies]
 dev = [
-  "rdkit>=2025.03", # Molecule processing and fingerprinting
   "jpype1>=1.4", # Chemistry Development Kit (CDK) bindings
-  "numba>=0.62", # JIT compilation for performance
   "pytest>=8",
   "pytest-cov",
   "ruff>=0.14",
@@ -71,9 +69,20 @@ all = ["usearchmolecules[dev,viz]"]
 "AWS Open Data" = "https://registry.opendata.aws/usearch-molecules/"
 "Bug Tracker" = "https://github.com/unum-science/USearchMolecules/issues"
 Documentation = "https://github.com/unum-science/USearchMolecules#readme"
-Homepage = "https://github.com/unum-science/USearchMolecules"
-"Hugging Face" = "https://huggingface.co/datasets/unum-cloud/USearchMolecules"
+Homepage = "https://www.unum.cloud/blog/search-billion-molecules-without-embeddings"
 Repository = "https://github.com/unum-science/USearchMolecules"
+
+[tool.uv.sources]
+numkong = { git = "https://github.com/ashvardanian/NumKong.git", rev = "6f58f78de9431047c51544c765cfa412a1aeaf68" }
+stringzilla = { git = "https://github.com/ashvardanian/StringZilla.git", rev = "a6f4b593b6e1fe67e3a39d4d81e7f5baa3872908" }
+usearch = { git = "https://github.com/unum-cloud/USearch.git", rev = "8122c932bb012caff9fdbad0c2d289ddeffc8f12" }
+
+# Keep local specialized USearch builds lightweight by compiling only the dataset's graph types.
+[tool.uv.config-settings-package.usearch]
+"cmake.define.USEARCH_DENSE_DTYPES" = "u1x8"
+"cmake.define.USEARCH_SHAPES_DTYPES" = "f16"
+"cmake.define.USEARCH_SHAPES_METRICS" = "chamfer"
+"cmake.define.USEARCH_SEQUENCE_METRICS" = "protein-alignment"
 
 [tool.setuptools.packages.find]
 exclude = ["tests*", "stats*"]
@@ -115,6 +124,11 @@ cuda-version = "12.9.*"
 nvmolkit = "0.4.*"
 python = "3.12.*"
 rdkit = "2025.03.*"
+
+[tool.pixi.pypi-options.dependency-overrides]
+numkong = { git = "https://github.com/ashvardanian/NumKong.git", rev = "6f58f78de9431047c51544c765cfa412a1aeaf68" }
+stringzilla = { git = "https://github.com/ashvardanian/StringZilla.git", rev = "a6f4b593b6e1fe67e3a39d4d81e7f5baa3872908" }
+usearch = { git = "https://github.com/unum-cloud/USearch.git", rev = "8122c932bb012caff9fdbad0c2d289ddeffc8f12" }
 
 [tool.pixi.pypi-dependencies]
 usearchmolecules = {path = ".", editable = true}

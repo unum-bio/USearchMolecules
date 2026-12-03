@@ -27,6 +27,7 @@ venv/
 env/
 ENV/
 .venv
+.pixi/
 
 # IDE
 .vscode/
@@ -50,6 +51,7 @@ htmlcov/
 dmypy.json
 
 # Data and build artifacts
+.cache/
 data/*
 !data/.gitkeep
 !data/README.md

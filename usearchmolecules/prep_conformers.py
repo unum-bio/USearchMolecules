@@ -321,23 +321,25 @@ def conformer_to_molblock(mol: Chem.Mol, conformer_id: int = -1) -> bytes:
 
 
 def compute_rmsd(mol: Chem.Mol, conformer_id_first: int, conformer_id_second: int) -> float:
-    """Calculate RMSD between two prealigned conformers.
+    """Calculate the RMSD between two conformers of the same molecule.
 
-    Conformers from ETKDG share the same coordinate frame, so no alignment is needed.
-    Uses NumKong's SIMD-accelerated RMSD without centering (equivalent to RDKit's
-    GetConformerRMS with prealigned=True), 10-100x faster depending on molecule size.
+    NumKong superposes the coordinates by rotation and translation while preserving atom correspondence.
 
     Args:
-        mol: RDKit molecule with conformers
-        conformer_id_first: First conformer ID
-        conformer_id_second: Second conformer ID
+        mol: RDKit molecule containing both conformers.
+        conformer_id_first: RDKit ID of the first conformer.
+        conformer_id_second: RDKit ID of the second conformer.
 
     Returns:
-        RMSD in Angstroms
+        RMSD in angstroms.
     """
-    positions_first = mol.GetConformer(conformer_id_first).GetPositions().astype(np.float32)
-    positions_second = mol.GetConformer(conformer_id_second).GetPositions().astype(np.float32)
-    return float(nk.rmsd(positions_first, positions_second).rmsd)
+    packed = nk.shapes_pack(
+        [
+            mol.GetConformer(conformer_id_first).GetPositions(),
+            mol.GetConformer(conformer_id_second).GetPositions(),
+        ]
+    )
+    return float(np.asarray(nk.rmsds_packed(packed[0], packed[1]))[0, 0])
 
 
 def remove_duplicate_conformers(
@@ -345,38 +347,31 @@ def remove_duplicate_conformers(
     energies: list[tuple[int, bool, float]],
     rmsd_threshold: float = 0.5,
 ) -> list[tuple[int, bool, float]]:
-    """Remove conformers that are too similar based on RMSD.
+    """Remove conformers closer than the threshold after superposition.
 
-    Extracts all conformer coordinates once, then uses NumKong's SIMD-accelerated
-    RMSD for pairwise comparison without alignment (prealigned ETKDG conformers).
+    NumKong packs each conformer's coordinates once and computes the pairwise RMSDs.
+    Each candidate is compared with the conformers already kept.
 
     Args:
-        mol: RDKit molecule with conformers
-        energies: List of (conformer_id, converged, energy) tuples (should be sorted by energy)
-        rmsd_threshold: RMSD threshold in Angstroms for duplicate detection
+        mol: RDKit molecule containing the conformers.
+        energies: `(conformer_id, converged, energy)` tuples in priority order.
+            Sort by ascending energy to prefer lower-energy conformers.
+        rmsd_threshold: RMSD cutoff for duplicates, in angstroms.
 
     Returns:
-        Filtered list of unique conformers
+        The retained entries in their original order.
     """
     if len(energies) <= 1:
         return energies
 
-    # Extract all conformer positions once to avoid repeated RDKit→NumPy conversion
-    positions = {
-        conformer_id: mol.GetConformer(conformer_id).GetPositions().astype(np.float32)
-        for conformer_id, _, _ in energies
-    }
-
-    unique_conformers = [energies[0]]  # Keep lowest energy conformer
-
-    for conformer_id, converged, energy in energies[1:]:
-        candidate = positions[conformer_id]
-        kept = np.stack([positions[unique_id] for unique_id, _, _ in unique_conformers])
-        rmsds = np.asarray(nk.rmsd(np.broadcast_to(candidate, kept.shape), kept).rmsd)
-        if not np.any(rmsds < rmsd_threshold):
-            unique_conformers.append((conformer_id, converged, energy))
-
-    return unique_conformers
+    points = [mol.GetConformer(conformer_id).GetPositions() for conformer_id, _, _ in energies]
+    packed = nk.shapes_pack(points, dtype="f32")
+    rmsds = np.asarray(nk.rmsds_packed(packed, packed))
+    kept: list[int] = []
+    for row in range(len(energies)):
+        if not any(rmsds[row, previous] < rmsd_threshold for previous in kept):
+            kept.append(row)
+    return [energies[row] for row in kept]
 
 
 def process_batch_to_conformers_gpu(

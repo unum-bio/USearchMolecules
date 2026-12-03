@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from multiprocessing import Process, cpu_count
 
 import pyarrow as pa
-from stringzilla import File, Str, Strs
+from stringzilla import File, String, Strings
 
 from usearchmolecules.dataset import SEED, SHARD_SIZE, shard_name, write_table
 
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class RawDataset:
-    lines: Strs
+    lines: Strings
     extractor: Callable
 
     def count_lines(self) -> int:
@@ -62,19 +62,19 @@ class RawDataset:
         return result
 
 
-def _shuffled_lines(paths: list[str]) -> Strs:
-    """Read newline-delimited files into one StringZilla tape, shuffled by SEED.
+def _shuffled_lines(paths: list[str]) -> Strings:
+    """Read newline-delimited files into a StringZilla tape shuffled by `SEED`.
 
-    A single file is wrapped zero-copy; multiple files are concatenated in memory first,
-    because StringZilla tapes cannot be joined in place.
+    Map a single file directly. With multiple files, concatenate their contents
+    in memory before splitting and shuffling the lines.
     """
     if len(paths) == 1:
-        return Str(File(paths[0])).splitlines().shuffled(SEED)
+        return String(File(paths[0])).splitlines().shuffled(SEED)
     chunks = []
     for path in paths:
-        text = str(Str(File(path)))
+        text = str(String(File(path)))
         chunks.append(text if text.endswith("\n") else text + "\n")
-    return Str("".join(chunks)).splitlines().shuffled(SEED)
+    return String("".join(chunks)).splitlines().shuffled(SEED)
 
 
 def pubchem(directory: os.PathLike, filename: str = "CID-SMILES") -> RawDataset:
@@ -145,7 +145,7 @@ def real(directory: os.PathLike):
             continue
 
         logger.info(f"Loading dataset: {filename}")
-        file_lines = Str(File(os.path.join(directory, filename))).splitlines()
+        file_lines = String(File(os.path.join(directory, filename))).splitlines()
         logger.info(f"Loaded dataset: {filename}")
         logger.info(f"Will filter {len(file_lines):,} lines in: {filename}")
 

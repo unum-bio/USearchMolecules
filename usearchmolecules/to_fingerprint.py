@@ -17,28 +17,41 @@ A search pipeline chains them: a similarity prefilter, then a substructure gate,
 Learn more:
 - SMILES notation: https://en.wikipedia.org/wiki/Simplified_molecular-input_line-entry_system
 - RDKit fingerprints: https://www.rdkit.org/docs/GettingStartedInPython.html#fingerprinting-and-molecular-similarity
+- Chemistry Development Kit for PubChem fingerprints: https://cdk.github.io/
+
+Project: USearchMolecules
+File: usearchmolecules/to_fingerprint.py
+Author: Ash Vardanian
+Date: November 18, 2023
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import cast
+from zipfile import is_zipfile
 
 import numpy as np
+from numpy.typing import NDArray
+from rdkit import Chem, DataStructs
+from rdkit.Chem import rdFingerprintGenerator, rdMolDescriptors
 
-# RDKit is required for MACCS, ECFP4, FCFP4 fingerprints
-try:
-    from rdkit import Chem
-    from rdkit.Chem import AllChem, MACCSkeys
+MACCS_BYTES = 21
+MORGAN_BITS = 2048
+MORGAN_BYTES = MORGAN_BITS // 8
+PUBCHEM_BITS = 881
+PUBCHEM_BYTES = (PUBCHEM_BITS + 7) // 8
 
-    RDKIT_AVAILABLE = True
-except ImportError:
-    RDKIT_AVAILABLE = False
-    print("Warning: RDKit not available - MACCS/ECFP4/FCFP4 fingerprints disabled")
+_ECFP4 = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=MORGAN_BITS)
+_FCFP4 = rdFingerprintGenerator.GetMorganGenerator(
+    radius=2, fpSize=MORGAN_BITS, atomInvariantsGenerator=rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
+)
 
 # JPype is optional, only needed for PubChem fingerprints via CDK
 try:
-    from jpype import JPackage, getDefaultJVMPath, isJVMStarted, startJVM
+    from jpype import JPackage, getDefaultJVMPath, isJVMStarted, startJVM  # type: ignore[import-untyped]
 
     JPYPE_AVAILABLE = True
 except ImportError:
@@ -46,30 +59,29 @@ except ImportError:
     # Don't print warning - JPype is optional for most use cases
 
 
-def molecule_to_maccs(x):
+def molecule_to_maccs(molecule: Chem.Mol) -> DataStructs.ExplicitBitVect:
     """Generate MACCS keys (166-bit structural fingerprint) from RDKit molecule."""
-    if not RDKIT_AVAILABLE:
-        raise ImportError("RDKit is required for MACCS fingerprints. Install with: pip install rdkit")
-    return MACCSkeys.GenMACCSKeys(x)
+    return cast("DataStructs.ExplicitBitVect", rdMolDescriptors.GetMACCSKeysFingerprint(molecule))
 
 
-def molecule_to_ecfp4(x):
+def molecule_to_ecfp4(molecule: Chem.Mol) -> DataStructs.ExplicitBitVect:
     """Generate ECFP4 fingerprint (Morgan, radius=2, 2048 bits) from RDKit molecule."""
-    if not RDKIT_AVAILABLE:
-        raise ImportError("RDKit is required for ECFP4 fingerprints. Install with: pip install rdkit")
-    return AllChem.GetMorganFingerprintAsBitVect(x, 2, nBits=2048)
+    return cast("DataStructs.ExplicitBitVect", _ECFP4.GetFingerprint(molecule))
 
 
-def molecule_to_fcfp4(x):
+def molecule_to_fcfp4(molecule: Chem.Mol) -> DataStructs.ExplicitBitVect:
     """Generate FCFP4 fingerprint (Morgan with features, radius=2, 2048 bits) from RDKit molecule."""
-    if not RDKIT_AVAILABLE:
-        raise ImportError("RDKit is required for FCFP4 fingerprints. Install with: pip install rdkit")
-    return AllChem.GetMorganFingerprintAsBitVect(x, 2, nBits=2048, useFeatures=True)
+    return cast("DataStructs.ExplicitBitVect", _FCFP4.GetFingerprint(molecule))
+
+
+def packed_ecfp4(molecule: Chem.Mol) -> NDArray[np.uint8]:
+    """Encode a molecule in the bit order of the published ECFP4 column."""
+    return np.packbits(_ECFP4.GetFingerprintAsNumPy(molecule), bitorder="big")
 
 
 def smiles_to_maccs_ecfp4_fcfp4(
     smiles: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8], NDArray[np.uint8]]:
     """Convert SMILES to packed binary fingerprints (MACCS, ECFP4, FCFP4).
 
     Args:
@@ -79,9 +91,11 @@ def smiles_to_maccs_ecfp4_fcfp4(
         Tuple of three packed numpy arrays (MACCS: 21 bytes, ECFP4: 256 bytes, FCFP4: 256 bytes)
     """
     molecule = Chem.MolFromSmiles(smiles)
+    if molecule is None:
+        raise ValueError(f"Invalid SMILES: {smiles!r}")
     return (
         np.packbits(molecule_to_maccs(molecule)),
-        np.packbits(molecule_to_ecfp4(molecule)),
+        packed_ecfp4(molecule),
         np.packbits(molecule_to_fcfp4(molecule)),
     )
 
@@ -91,7 +105,7 @@ _cdk_smiles_parser = None
 _cdk_fingerprinter = None
 
 
-def smiles_to_pubchem(smiles: str) -> tuple[np.ndarray]:
+def smiles_to_pubchem(smiles: str) -> tuple[NDArray[np.uint8]]:
     """Convert SMILES to PubChem fingerprint using Chemistry Development Kit (CDK).
 
     Initializes JVM on first call and caches CDK components for subsequent calls.
@@ -118,7 +132,10 @@ def smiles_to_pubchem(smiles: str) -> tuple[np.ndarray]:
         cdk_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cdk-2.2.jar")
         if not os.path.exists(cdk_path):
             raise FileNotFoundError(f"CDK jar not found at {cdk_path}; PubChem fingerprints need it")
+        if not is_zipfile(cdk_path):
+            raise RuntimeError(f"CDK jar at {cdk_path} is not hydrated; fetch it with Git LFS before building")
         startJVM(getDefaultJVMPath(), f"-Djava.class.path={cdk_path}")
+    if _cdk is None:
         _cdk = JPackage("org").openscience.cdk
         if not hasattr(_cdk, "smiles"):
             raise RuntimeError(f"CDK classes not reachable from {cdk_path}; the JVM started without it")
@@ -132,7 +149,7 @@ def smiles_to_pubchem(smiles: str) -> tuple[np.ndarray]:
     molecule = _cdk_smiles_parser.parseSmiles(smiles)
     cdk_fingerprint = _cdk_fingerprinter.getBitFingerprint(molecule)
     cdk_set_bits = list(cdk_fingerprint.getSetbits())
-    bitset = np.zeros(881, dtype=np.uint8)
+    bitset = np.zeros(PUBCHEM_BITS, dtype=np.uint8)
     bitset[cdk_set_bits] = 1
     bitset = np.packbits(bitset)
     return (bitset,)
@@ -147,9 +164,22 @@ class FingerprintShape:
     include_fcfp4: bool = False
     nbytes_padding: int = 0
 
+    def columns(self) -> Iterator[tuple[str, int, int]]:
+        """Yield each stored fingerprint column with its byte offset and width."""
+        offset = 0
+        if self.include_maccs:
+            yield "maccs", offset, MACCS_BYTES
+            offset += MACCS_BYTES
+        offset += self.nbytes_padding
+        if self.include_ecfp4:
+            yield "ecfp4", offset, MORGAN_BYTES
+            offset += MORGAN_BYTES
+        if self.include_fcfp4:
+            yield "fcfp4", offset, MORGAN_BYTES
+
     @property
     def nbytes(self) -> int:
-        return self.include_maccs * 21 + self.nbytes_padding + self.include_ecfp4 * 256 + self.include_fcfp4 * 256
+        return self.nbytes_padding + sum(width for _, _, width in self.columns())
 
     @property
     def nbits(self) -> int:
